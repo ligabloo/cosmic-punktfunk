@@ -23,7 +23,7 @@ jobs:
       punktfunk_update: ${{ steps.punktfunk.outputs.update }}
       punktfunk_version: ${{ steps.punktfunk.outputs.latest }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Check latest cosmic-comp tag
         id: cosmic
@@ -99,7 +99,7 @@ jobs:
             libxkbcommon-dev \
             pkg-config
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Bump UPSTREAM_VERSION in packages/cosmic-comp/upstream.env
         shell: bash
@@ -192,7 +192,7 @@ jobs:
             mold \
             pkg-config
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Bump UPSTREAM_VERSION in packages/punktfunk/upstream.env
         shell: bash

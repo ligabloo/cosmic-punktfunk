@@ -41,7 +41,7 @@ jobs:
             libxkbcommon-dev \
             pkg-config
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Clone upstream & apply patches
         run: ./scripts/apply-patches.sh cosmic-comp
