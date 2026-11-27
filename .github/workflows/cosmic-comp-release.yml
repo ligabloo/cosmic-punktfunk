@@ -52,6 +52,7 @@ jobs:
 
       - name: Compute release tag and patch revision
         id: version
+        shell: bash
         run: |
           source ./packages/cosmic-comp/upstream.env
           PREFIX="cosmic-comp-${UPSTREAM_TAG}-patched."
