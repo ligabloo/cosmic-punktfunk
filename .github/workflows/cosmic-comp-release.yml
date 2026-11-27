@@ -54,6 +54,7 @@ jobs:
         id: version
         shell: bash
         run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           source ./packages/cosmic-comp/upstream.env
           PREFIX="cosmic-comp-${UPSTREAM_TAG}-patched."
           LAST=$(git tag -l "${PREFIX}*" --sort=-v:refname | head -n1)

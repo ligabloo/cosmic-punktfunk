@@ -104,6 +104,7 @@ jobs:
       - name: Bump UPSTREAM_VERSION in packages/cosmic-comp/upstream.env
         shell: bash
         run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           sed -i "s/^UPSTREAM_VERSION=.*/UPSTREAM_VERSION=${{ needs.detect.outputs.cosmic_comp_version }}/" \
             packages/cosmic-comp/upstream.env
 
@@ -196,6 +197,7 @@ jobs:
       - name: Bump UPSTREAM_VERSION in packages/punktfunk/upstream.env
         shell: bash
         run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           sed -i "s/^UPSTREAM_VERSION=.*/UPSTREAM_VERSION=${{ needs.detect.outputs.punktfunk_version }}/" \
             packages/punktfunk/upstream.env
 

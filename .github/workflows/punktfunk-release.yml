@@ -52,6 +52,7 @@ jobs:
         id: version
         shell: bash
         run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           source ./packages/punktfunk/upstream.env
           PREFIX="punktfunk-${UPSTREAM_TAG}-cosmic."
           LAST=$(git tag -l "${PREFIX}*" --sort=-v:refname | head -n1)
