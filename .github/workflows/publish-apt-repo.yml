@@ -138,7 +138,7 @@ jobs:
           Signed-By: /etc/apt/keyrings/cosmic-punktfunk.gpg
           SRC
           sudo tee /etc/apt/preferences.d/cosmic-punktfunk >/dev/null &lt;&lt;'PIN'
-          Package: cosmic-comp punktfunk-host
+          Package: cosmic-comp punktfunk-host punktfunk-seats
           Pin: origin "${REPO_OWNER}.github.io"
           Pin-Priority: 1001
           PIN

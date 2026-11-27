@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Sets up the cosmic-punktfunk GitHub Pages APT repository with Pin-Priority 1001
-# and installs cosmic-comp and punktfunk-host on Pop!_OS / Ubuntu 26.04.
+# Sets up the cosmic-punktfunk GitHub Pages APT repository (Pin-Priority 1001) plus the upstream
+# punktfunk APT repository (Pin-Priority 500, so ours always wins), and installs cosmic-comp and
+# punktfunk-host on Pop!_OS / Ubuntu 26.04.
 
 PAGES_URL="${PAGES_URL:-}"
+# Upstream punktfunk APT repo (provides punktfunk-web, -scripting, etc. and the base host deps).
+UPSTREAM_PUNKTFUNK_URL="${UPSTREAM_PUNKTFUNK_URL:-https://git.unom.io/api/packages/unom/debian}"
+UPSTREAM_PUNKTFUNK_HOST="${UPSTREAM_PUNKTFUNK_URL#https://}"
+UPSTREAM_PUNKTFUNK_HOST="${UPSTREAM_PUNKTFUNK_HOST%%/*}"
 PACKAGES=("cosmic-comp" "punktfunk-host")
 DO_INSTALL=1
 
@@ -98,11 +103,33 @@ Architectures: $(dpkg --print-architecture)
 Signed-By: /etc/apt/keyrings/cosmic-punktfunk.gpg
 EOF
 
-echo "==> Setting APT pin priority (1001) in /etc/apt/preferences.d/cosmic-punktfunk..."
+echo "==> Configuring upstream punktfunk APT repository (${UPSTREAM_PUNKTFUNK_URL})..."
+if [ -e /etc/apt/sources.list.d/punktfunk.list ]; then
+  echo "    /etc/apt/sources.list.d/punktfunk.list already exists, leaving it as is."
+else
+  curl -fsSL "${UPSTREAM_PUNKTFUNK_URL}/repository.key" \
+    | $SUDO tee /etc/apt/keyrings/punktfunk.asc >/dev/null
+  $SUDO chmod 0644 /etc/apt/keyrings/punktfunk.asc
+  $SUDO tee /etc/apt/sources.list.d/punktfunk-upstream.sources >/dev/null <<EOF
+Types: deb
+URIs: ${UPSTREAM_PUNKTFUNK_URL}
+Suites: stable
+Components: main
+Architectures: $(dpkg --print-architecture)
+Signed-By: /etc/apt/keyrings/punktfunk.asc
+EOF
+fi
+
+echo "==> Setting APT pin priorities in /etc/apt/preferences.d/cosmic-punktfunk..."
+echo "    ours: 1001 (cosmic-comp, punktfunk-host, punktfunk-seats) / upstream punktfunk: 500"
 $SUDO tee /etc/apt/preferences.d/cosmic-punktfunk >/dev/null <<EOF
-Package: cosmic-comp punktfunk-host
+Package: cosmic-comp punktfunk-host punktfunk-seats
 Pin: origin "${ORIGIN_HOST}"
 Pin-Priority: 1001
+
+Package: punktfunk-*
+Pin: origin "${UPSTREAM_PUNKTFUNK_HOST}"
+Pin-Priority: 500
 EOF
 
 echo "==> Updating APT package index..."

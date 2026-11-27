@@ -13,10 +13,11 @@ VERSION="${UPSTREAM_VERSION}+cosmic.${PATCH_REV}"
 
 mkdir -p "$PKG_DIR/dist"
 
-echo "Building punktfunk-host ${VERSION} (${ARCH})..."
+echo "Building punktfunk-host + punktfunk-seats ${VERSION} (${ARCH})..."
 (
   cd "$PKG_DIR/src"
   VERSION="$VERSION" ARCH="$ARCH" bash packaging/debian/build-deb.sh
+  VERSION="$VERSION" ARCH="$ARCH" bash packaging/debian/build-seats-deb.sh
 )
 
 cp "$PKG_DIR/src/dist/"*.deb "$PKG_DIR/dist/"
