@@ -7,17 +7,16 @@ Automated patch & `.deb` build monorepo tracking:
 ## How It Works
 
 1. Each package has its own `packages/<pkg>/upstream.env` pinning `UPSTREAM_VERSION`.
-2. **`renovate.json`** watches all `packages/*/upstream.env` files against upstream git tags (`epoch-*` for `cosmic-comp`, `v*` for `punktfunk`) and opens independent PRs.
-3. Per-package GitHub Actions test workflows (`cosmic-comp-test.yml`, `punktfunk-test.yml`) clone upstream, apply `packages/<pkg>/patches/*.patch`, compile, and run tests.
-4. Green Renovate PRs auto-merge into `main`, triggering per-package release workflows (`cosmic-comp-release.yml`, `punktfunk-release.yml`) to build `.deb` packages and publish to GitHub Releases.
+2. **`.github/workflows/check-upstream.yml`** polls upstream git tags every 4 hours (`epoch-*` for `cosmic-comp`, `v*` for `punktfunk`).
+3. When a new release appears, it applies `packages/<pkg>/patches/*.patch` and runs `cargo check` / `cargo test` inside `ubuntu:26.04`:
+   - If green, it commits the `UPSTREAM_VERSION` bump to `main` and triggers the package's release workflow (`cosmic-comp-release.yml` or `punktfunk-release.yml`).
+   - If a patch conflicts or tests fail, it opens a GitHub Issue with the failure log.
+4. When a release workflow finishes, **`.github/workflows/publish-apt-repo.yml`** rebuilds and signs the GitHub Pages APT repository.
 
 ## One-Time GitHub Setup
 
 1. Create a GitHub repository and push this repo to `main`.
-2. Install the [Renovate GitHub App](https://github.com/apps/renovate) on the repository.
-3. In **Settings → General**, enable **Allow auto-merge**.
-4. In **Settings → Rules → Rulesets** (on `main`), require `verify-cosmic-comp` and `verify-punktfunk` status checks (or configure path-conditional required checks).
-5. Enable the **GitHub Pages APT Repository**:
+2. Enable the **GitHub Pages APT Repository**:
    - In **Settings → Pages**, set **Source** to **GitHub Actions**.
    - Generate a signing key locally and add it as `APT_GPG_PRIVATE_KEY` in **Settings → Secrets and variables → Actions**:
      ```bash

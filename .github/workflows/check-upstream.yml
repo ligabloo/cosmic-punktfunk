@@ -1,0 +1,252 @@
+name: Check Upstream Releases
+
+on:
+  schedule:
+    - cron: '0 */4 * * *' # Check every 4 hours
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+  actions: write
+
+concurrency:
+  group: check-upstream
+  cancel-in-progress: false
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    outputs:
+      cosmic_comp_update: ${{ steps.cosmic.outputs.update }}
+      cosmic_comp_version: ${{ steps.cosmic.outputs.latest }}
+      punktfunk_update: ${{ steps.punktfunk.outputs.update }}
+      punktfunk_version: ${{ steps.punktfunk.outputs.latest }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check latest cosmic-comp tag
+        id: cosmic
+        shell: bash
+        run: |
+          source ./packages/cosmic-comp/upstream.env
+          LATEST=$(git ls-remote --tags --refs "$UPSTREAM_REPO" \
+            | sed 's|.*/||' \
+            | grep -E '^epoch-[0-9]+\.[0-9]+\.[0-9]+$' \
+            | sed 's/^epoch-//' \
+            | sort -V \
+            | tail -n1)
+          echo "current=$UPSTREAM_VERSION latest=$LATEST"
+          if [ -n "$LATEST" ] && [ "$LATEST" != "$UPSTREAM_VERSION" ] && \
+             [ "$(printf '%s\n%s\n' "$UPSTREAM_VERSION" "$LATEST" | sort -V | tail -n1)" = "$LATEST" ]; then
+            echo "update=true" >> "$GITHUB_OUTPUT"
+            echo "latest=$LATEST" >> "$GITHUB_OUTPUT"
+          else
+            echo "update=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check latest punktfunk tag
+        id: punktfunk
+        shell: bash
+        run: |
+          source ./packages/punktfunk/upstream.env
+          LATEST=$(git ls-remote --tags --refs "$UPSTREAM_REPO" \
+            | sed 's|.*/||' \
+            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+            | sed 's/^v//' \
+            | sort -V \
+            | tail -n1)
+          echo "current=$UPSTREAM_VERSION latest=$LATEST"
+          if [ -n "$LATEST" ] && [ "$LATEST" != "$UPSTREAM_VERSION" ] && \
+             [ "$(printf '%s\n%s\n' "$UPSTREAM_VERSION" "$LATEST" | sort -V | tail -n1)" = "$LATEST" ]; then
+            echo "update=true" >> "$GITHUB_OUTPUT"
+            echo "latest=$LATEST" >> "$GITHUB_OUTPUT"
+          else
+            echo "update=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  update-cosmic-comp:
+    needs: detect
+    if: needs.detect.outputs.cosmic_comp_update == 'true'
+    runs-on: ubuntu-latest
+    container:
+      image: ubuntu:26.04
+    steps:
+      - name: Install base tools and build dependencies
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential \
+            ca-certificates \
+            cmake \
+            curl \
+            dpkg-dev \
+            gh \
+            git \
+            libdbus-1-dev \
+            libdisplay-info-dev \
+            libegl1-mesa-dev \
+            libfontconfig-dev \
+            libgbm-dev \
+            libinput-dev \
+            libpixman-1-dev \
+            libseat-dev \
+            libsystemd-dev \
+            libudev-dev \
+            libwayland-dev \
+            libxcb1-dev \
+            libxkbcommon-dev \
+            pkg-config
+
+      - uses: actions/checkout@v4
+
+      - name: Bump UPSTREAM_VERSION in packages/cosmic-comp/upstream.env
+        shell: bash
+        run: |
+          sed -i "s/^UPSTREAM_VERSION=.*/UPSTREAM_VERSION=${{ needs.detect.outputs.cosmic_comp_version }}/" \
+            packages/cosmic-comp/upstream.env
+
+      - name: Clone upstream & apply patches
+        run: ./scripts/apply-patches.sh cosmic-comp
+
+      - name: Detect Rust toolchain from upstream
+        id: rust-version
+        run: |
+          CHANNEL=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' packages/cosmic-comp/src/rust-toolchain.toml)
+          echo "channel=${CHANNEL:-stable}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: ${{ steps.rust-version.outputs.channel }}
+          rustflags: ''
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: packages/cosmic-comp/src
+          key: cosmic-comp
+
+      - name: Test patched cosmic-comp
+        working-directory: packages/cosmic-comp/src
+        run: |
+          cargo check --all-targets --locked
+          cargo test --lib --locked
+
+      - name: Commit bump & trigger release build
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add packages/cosmic-comp/upstream.env
+          git commit -m "chore(cosmic-comp): bump upstream to epoch-${{ needs.detect.outputs.cosmic_comp_version }}"
+          git pull --rebase origin main
+          git push origin main
+          gh workflow run cosmic-comp-release.yml --repo "${{ github.repository }}"
+
+      - name: Open issue on patch or test failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          TITLE="cosmic-comp epoch-${{ needs.detect.outputs.cosmic_comp_version }} needs patch rebase"
+          EXISTING=$(gh issue list --repo "${{ github.repository }}" --state open --search "\"$TITLE\" in:title" --json number --jq 'length')
+          if [ "$EXISTING" -eq 0 ]; then
+            gh issue create --repo "${{ github.repository }}" \
+              --title "$TITLE" \
+              --body "Automated patch/test check failed for upstream \`epoch-${{ needs.detect.outputs.cosmic_comp_version }}\`. See run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          fi
+
+  update-punktfunk:
+    needs: detect
+    if: needs.detect.outputs.punktfunk_update == 'true'
+    runs-on: ubuntu-latest
+    container:
+      image: ubuntu:26.04
+    steps:
+      - name: Install base tools and build dependencies
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential \
+            ca-certificates \
+            clang \
+            cmake \
+            curl \
+            dpkg-dev \
+            gh \
+            git \
+            libclang-dev \
+            libdrm-dev \
+            libegl-dev \
+            libgbm-dev \
+            libgl-dev \
+            libpipewire-0.3-dev \
+            libvulkan-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            mold \
+            pkg-config
+
+      - uses: actions/checkout@v4
+
+      - name: Bump UPSTREAM_VERSION in packages/punktfunk/upstream.env
+        shell: bash
+        run: |
+          sed -i "s/^UPSTREAM_VERSION=.*/UPSTREAM_VERSION=${{ needs.detect.outputs.punktfunk_version }}/" \
+            packages/punktfunk/upstream.env
+
+      - name: Clone upstream & apply patches
+        run: ./scripts/apply-patches.sh punktfunk
+
+      - name: Detect Rust toolchain from upstream
+        id: rust-version
+        run: |
+          CHANNEL=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' packages/punktfunk/src/rust-toolchain.toml)
+          echo "channel=${CHANNEL:-stable}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: ${{ steps.rust-version.outputs.channel }}
+          rustflags: ''
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: packages/punktfunk/src
+          key: punktfunk
+
+      - name: Test patched punktfunk
+        working-directory: packages/punktfunk/src
+        run: |
+          cargo test --locked -p punktfunk-core -p pf-vdisplay -p pf-inject
+          cargo check --locked --features punktfunk-host/nvenc,punktfunk-host/vulkan-encode -p punktfunk-host -p punktfunk-encode-worker
+
+      - name: Commit bump & trigger release build
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add packages/punktfunk/upstream.env
+          git commit -m "chore(punktfunk): bump upstream to v${{ needs.detect.outputs.punktfunk_version }}"
+          git pull --rebase origin main
+          git push origin main
+          gh workflow run punktfunk-release.yml --repo "${{ github.repository }}"
+
+      - name: Open issue on patch or test failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          TITLE="punktfunk v${{ needs.detect.outputs.punktfunk_version }} needs patch rebase"
+          EXISTING=$(gh issue list --repo "${{ github.repository }}" --state open --search "\"$TITLE\" in:title" --json number --jq 'length')
+          if [ "$EXISTING" -eq 0 ]; then
+            gh issue create --repo "${{ github.repository }}" \
+              --title "$TITLE" \
+              --body "Automated patch/test check failed for upstream \`v${{ needs.detect.outputs.punktfunk_version }}\`. See run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          fi
