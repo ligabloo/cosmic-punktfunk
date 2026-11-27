@@ -10,7 +10,7 @@ DO_INSTALL=1
 
 usage() {
   cat <<'EOF'
-Usage: install-apt-repo.sh [OPTIONS]
+Usage: install.sh [OPTIONS]
 
 Options:
   --url URL          GitHub Pages APT repo URL (e.g. https://user.github.io/cosmic-punktfunk)

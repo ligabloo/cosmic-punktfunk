@@ -115,7 +115,7 @@ jobs:
           PAGES_URL="https://${REPO_OWNER}.github.io/${REPO_NAME}"
 
           sed "s|^PAGES_URL=\"\${PAGES_URL:-}\"|PAGES_URL=\"\${PAGES_URL:-${PAGES_URL}}\"|" \
-            scripts/install-apt-repo.sh > apt-repo/install.sh
+            scripts/install.sh > apt-repo/install.sh
           chmod 0755 apt-repo/install.sh
 
           cat > apt-repo/index.html <<EOF

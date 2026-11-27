@@ -31,11 +31,14 @@ Automated patch & `.deb` build monorepo tracking:
 Once the `Publish APT Repository (GitHub Pages)` workflow has run, you can set up the repo (with `Pin-Priority: 1001` so patched `cosmic-comp` takes precedence over stock Pop!_OS packages) and install both packages in one step:
 
 ```bash
-# Hosted one-liner (replace <USER> and <REPO>):
-curl -fsSL https://<USER>.github.io/<REPO>/install.sh | bash
+# Hosted one-liner (once Pages is deployed):
+curl -fsSL https://ligabloo.github.io/cosmic-punktfunk/install.sh | bash
+
+# Or directly from main (raw GitHub):
+curl -fsSL https://raw.githubusercontent.com/ligabloo/cosmic-punktfunk/main/scripts/install.sh | bash -s -- --url https://ligabloo.github.io/cosmic-punktfunk
 
 # Or locally from a clone of this repo:
-./scripts/install-apt-repo.sh
+./scripts/install.sh
 # (Also supports --url <URL>, --cosmic-only, --punktfunk-only, --no-install)
 ```
 
