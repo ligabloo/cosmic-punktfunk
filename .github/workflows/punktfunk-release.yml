@@ -109,5 +109,6 @@ jobs:
         run: |
           gh release create "${{ needs.build.outputs.release_tag }}" \
             dist/* \
+            --repo "${{ github.repository }}" \
             --title "punktfunk ${{ needs.build.outputs.upstream_tag }} (${{ needs.build.outputs.release_tag }})" \
             --notes "Patched build of \`punktfunk/punktfunk\` \`${{ needs.build.outputs.upstream_tag }}\` with COSMIC desktop support."

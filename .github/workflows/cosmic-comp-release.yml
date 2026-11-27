@@ -111,5 +111,6 @@ jobs:
         run: |
           gh release create "${{ needs.build.outputs.release_tag }}" \
             dist/* \
+            --repo "${{ github.repository }}" \
             --title "cosmic-comp ${{ needs.build.outputs.upstream_tag }} (${{ needs.build.outputs.release_tag }})" \
             --notes "Patched build of \`pop-os/cosmic-comp\` \`${{ needs.build.outputs.upstream_tag }}\` with virtual display support."
