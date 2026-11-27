@@ -1,0 +1,1447 @@
+From 198bc129cf35e51569ece15550a972c3b6e8ceff Mon Sep 17 00:00:00 2001
+From: Virtual Display Patch <patch@local>
+Date: Thu, 26 Nov 2026 21:06:12 -0300
+Subject: [PATCH] Add virtual display support to KMS backend and D-Bus
+
+---
+ src/backend/kms/mod.rs               |  78 ++-
+ src/backend/kms/virtual_output.rs    | 781 +++++++++++++++++++++++++++
+ src/dbus/mod.rs                      |  19 +
+ src/dbus/virtual_output.rs           | 301 +++++++++++
+ src/lib.rs                           |   3 +
+ src/wayland/handlers/dmabuf.rs       |   2 +-
+ src/wayland/handlers/output_power.rs |  30 +-
+ 7 files changed, 1207 insertions(+), 7 deletions(-)
+ create mode 100644 src/backend/kms/virtual_output.rs
+ create mode 100644 src/dbus/virtual_output.rs
+
+diff --git a/src/backend/kms/mod.rs b/src/backend/kms/mod.rs
+index df06dd6..b53c844 100644
+--- a/src/backend/kms/mod.rs
++++ b/src/backend/kms/mod.rs
+@@ -63,15 +63,19 @@ mod device;
+ mod drm_helpers;
+ pub mod render;
+ mod surface;
++pub mod virtual_output;
+ use device::*;
+ pub(crate) use surface::Surface;
+ pub use surface::Timings;
++pub(crate) use virtual_output::VirtualOutput;
+ 
+-use super::render::{CLEAR_COLOR, CursorMode, output_elements};
++use super::render::{CLEAR_COLOR, CursorMode, init_shaders, output_elements};
+ 
+ #[derive(Debug)]
+ pub struct KmsState {
+     pub drm_devices: IndexMap<DrmNode, Device>,
++    pub virtual_outputs: IndexMap<String, VirtualOutput>,
++    pub(crate) next_virtual_id: u32,
+     pub input_devices: HashMap<String, input::Device>,
+     pub primary_node: Arc<RwLock<Option<DrmNode>>>,
+     // Mesa llvmpipe renderer, if supported and there are no render nodes
+@@ -87,6 +91,7 @@ pub struct KmsState {
+ 
+ pub struct KmsGuard<'a> {
+     pub drm_devices: IndexMap<DrmNode, LockedDevice<'a>>,
++    pub virtual_outputs: &'a mut IndexMap<String, VirtualOutput>,
+     pub primary_node: Arc<RwLock<Option<DrmNode>>>,
+     api: &'a mut GpuManager<GbmGlowBackend<DrmDeviceFd>>,
+     session: &'a LibSeatSession,
+@@ -131,6 +136,8 @@ pub fn init_backend(
+     // finish backend initialization
+     state.backend = BackendData::Kms(KmsState {
+         drm_devices: IndexMap::new(),
++        virtual_outputs: IndexMap::new(),
++        next_virtual_id: 0,
+         input_devices: HashMap::new(),
+         primary_node: Arc::new(RwLock::new(None)),
+         software_renderer: None,
+@@ -216,6 +223,30 @@ pub fn init_backend(
+     }
+     state.update_default_feedback();
+ 
++    // Spawn virtual outputs requested via COSMIC_VIRTUAL_OUTPUTS, or an automatic
++    // headless fallback output when no physical monitors are connected.
++    if let Ok(spec) = std::env::var("COSMIC_VIRTUAL_OUTPUTS") {
++        for (name, w, h, refresh_mhz) in virtual_output::parse_virtual_outputs_spec(&spec) {
++            match state.create_virtual_output_unconfigured(name, w, h, refresh_mhz) {
++                Ok(output) => outputs.push(output),
++                Err(err) => warn!(?err, "Failed to create configured virtual output"),
++            }
++        }
++    }
++    if outputs.is_empty() {
++        let (name, w, h, refresh_mhz) = virtual_output::default_headless_spec();
++        info!(
++            "No physical displays detected; creating headless fallback virtual output {}x{}@{}Hz",
++            w,
++            h,
++            refresh_mhz / 1000
++        );
++        match state.create_virtual_output_unconfigured(name, w, h, refresh_mhz) {
++            Ok(output) => outputs.push(output),
++            Err(err) => warn!(?err, "Failed to create headless fallback virtual output"),
++        }
++    }
++
+     if let Err(err) = state.refresh_output_config() {
+         info!(
+             ?err,
+@@ -361,7 +392,10 @@ fn software_renderer() -> anyhow::Result<GlowRenderer> {
+         .ok_or_else(|| anyhow::anyhow!("no EGL device found with `EGL_MESA_device_software`"))?;
+     let display = unsafe { EGLDisplay::new(device)? };
+     let context = EGLContext::new(&display)?;
+-    unsafe { Ok(GlowRenderer::new(context)?) }
++    let mut renderer = unsafe { GlowRenderer::new(context)? };
++    init_shaders(std::borrow::BorrowMut::borrow_mut(&mut renderer))
++        .context("Failed to compile shaders for software renderer")?;
++    Ok(renderer)
+ }
+ 
+ fn init_udev(
+@@ -438,6 +472,9 @@ impl State {
+                 lease_state.resume::<State>();
+             }
+         }
++        for vo in backend.virtual_outputs.values_mut() {
++            vo.resume();
++        }
+ 
+         // update state and schedule new render,
+         // after processing the rest of the pending event loop events
+@@ -522,6 +559,9 @@ impl State {
+             }
+             device.drm.pause();
+         }
++        for vo in backend.virtual_outputs.values_mut() {
++            vo.pause();
++        }
+     }
+ 
+     fn select_primary_gpu(&mut self, dh: &DisplayHandle) -> Result<()> {
+@@ -791,14 +831,27 @@ impl KmsState {
+         {
+             surface.schedule_render();
+         }
++        for vo in self
++            .virtual_outputs
++            .values_mut()
++            .filter(|v| v.output == *output || v.output.mirroring().is_some_and(|o| &o == output))
++        {
++            vo.schedule_render();
++        }
+     }
+ 
+     pub fn target_node_for_output(&self, output: &Output) -> Option<DrmNode> {
+         self.drm_devices
+             .values()
+             .find(|dev| dev.inner.surfaces.values().any(|s| s.output == *output))
+-            .map(|dev| &dev.inner.render_node)
+-            .copied()
++            .map(|dev| dev.inner.render_node)
++            .or_else(|| {
++                self.virtual_outputs
++                    .values()
++                    .any(|v| v.output == *output)
++                    .then(|| *self.primary_node.read().unwrap())
++                    .flatten()
++            })
+     }
+ 
+     pub fn update_screen_filter(&mut self, screen_filter: &ScreenFilter) -> Result<()> {
+@@ -807,6 +860,9 @@ impl KmsState {
+                 surface.set_screen_filter(screen_filter.clone());
+             }
+         }
++        for vo in self.virtual_outputs.values_mut() {
++            vo.set_screen_filter(screen_filter.clone());
++        }
+ 
+         // We don't expect this to fail in a meaningful way.
+         // The shader is already compiled at this point and we don't rely on any features,
+@@ -878,6 +934,7 @@ impl KmsState {
+                 .iter_mut()
+                 .map(|(node, device)| (*node, device.lock()))
+                 .collect(),
++            virtual_outputs: &mut self.virtual_outputs,
+             primary_node: self.primary_node.clone(),
+             api: &mut self.api,
+             session: &self.session,
+@@ -895,6 +952,13 @@ impl KmsGuard<'_> {
+         {
+             surface.schedule_render();
+         }
++        for vo in self
++            .virtual_outputs
++            .values_mut()
++            .filter(|v| v.output == *output || v.output.mirroring().is_some_and(|o| &o == output))
++        {
++            vo.schedule_render();
++        }
+     }
+ 
+     pub fn refresh_used_devices(&mut self) -> Result<()> {
+@@ -950,6 +1014,7 @@ impl KmsGuard<'_> {
+                     })
+                     .map(|(_, output)| output.clone())
+             })
++            .chain(self.virtual_outputs.values().map(|vo| vo.output.clone()))
+             .collect()
+     }
+ 
+@@ -1347,6 +1412,11 @@ impl KmsGuard<'_> {
+             }
+         }
+ 
++        // Validate and apply virtual output configuration
++        for vo in self.virtual_outputs.values_mut() {
++            vo.apply_config(test_only)?;
++        }
++
+         // we need to handle mirroring, after all outputs have been enabled
+         let all_outputs = self.all_outputs();
+         for device in self.drm_devices.values_mut() {
+diff --git a/src/backend/kms/virtual_output.rs b/src/backend/kms/virtual_output.rs
+new file mode 100644
+index 0000000..1666937
+--- /dev/null
++++ b/src/backend/kms/virtual_output.rs
+@@ -0,0 +1,781 @@
++// SPDX-License-Identifier: GPL-3.0-only
++
++use std::{
++    cell::RefCell,
++    fmt,
++    time::{Duration, Instant},
++};
++
++use anyhow::{Context, Result, anyhow, bail};
++use calloop::{
++    LoopHandle, RegistrationToken,
++    channel::{Event, Sender, channel},
++    timer::{TimeoutAction, Timer},
++};
++use cosmic_comp_config::output::comp::{AdaptiveSync, OutputConfig, OutputState};
++use smithay::{
++    backend::{
++        allocator::Fourcc,
++        drm::{DrmNode, VrrSupport},
++        renderer::{
++            ContextId, Offscreen, Renderer,
++            damage::{OutputDamageTracker, RenderOutputResult},
++            element::RenderElement,
++            gles::{GlesRenderbuffer, GlesTexture},
++        },
++        session::Session,
++    },
++    output::{Mode as OutputMode, Output, PhysicalProperties, Scale, Subpixel},
++    reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback,
++    utils::{Point, Transform},
++    wayland::presentation::Refresh,
++};
++use tracing::{error, info, warn};
++
++use crate::{
++    backend::render::{
++        self, CursorMode, ScreenFilterStorage,
++        element::{AsGlowRenderer, CosmicElement},
++    },
++    config::{CompOutputConfig, ScreenFilter},
++    dbus::virtual_output::VirtualOutputRequest,
++    shell::{CosmicMappedRenderElement, WorkspaceRenderElement},
++    state::{BackendData, Common, State},
++    utils::prelude::{OutputExt, SeatExt},
++    wayland::protocols::output_power::{OutputPowerHandler, OutputPowerState},
++};
++
++const DEFAULT_WIDTH: u32 = 1920;
++const DEFAULT_HEIGHT: u32 = 1080;
++const DEFAULT_REFRESH_MHZ: u32 = 60_000;
++const MIN_DIMENSION: u32 = 64;
++const MAX_DIMENSION: u32 = 16_384;
++const MIN_REFRESH_MHZ: u32 = 1_000;
++const MAX_REFRESH_MHZ: u32 = 1_000_000;
++
++const STANDARD_MODES: &[(i32, i32, i32)] = &[
++    (1280, 720, 60_000),
++    (1920, 1080, 60_000),
++    (1920, 1200, 60_000),
++    (2560, 1440, 60_000),
++    (2560, 1600, 60_000),
++    (3840, 2160, 60_000),
++];
++
++pub struct VirtualOutput {
++    pub output: Output,
++    damage_tracker: OutputDamageTracker,
++    screen_filter_state: ScreenFilterStorage,
++    offscreen: Option<(ContextId<GlesTexture>, GlesRenderbuffer)>,
++    loop_handle: LoopHandle<'static, State>,
++    render_timer: Option<RegistrationToken>,
++    last_render: Option<Instant>,
++    dirty: bool,
++    frame_seq: usize,
++    dpms: bool,
++    enabled: bool,
++}
++
++impl fmt::Debug for VirtualOutput {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.debug_struct("VirtualOutput")
++            .field("output", &self.output.name())
++            .field("dpms", &self.dpms)
++            .field("enabled", &self.enabled)
++            .field("dirty", &self.dirty)
++            .finish()
++    }
++}
++
++impl Drop for VirtualOutput {
++    fn drop(&mut self) {
++        if let Some(token) = self.render_timer.take() {
++            self.loop_handle.remove(token);
++        }
++    }
++}
++
++impl VirtualOutput {
++    pub fn new(
++        name: String,
++        width: u32,
++        height: u32,
++        refresh_mhz: u32,
++        position: (u32, u32),
++        screen_filter: ScreenFilter,
++        loop_handle: LoopHandle<'static, State>,
++    ) -> Result<Self> {
++        let (width, height, refresh_mhz) = validate_mode(width, height, refresh_mhz)?;
++
++        let model = format!(
++            "Virtual {}x{}@{}Hz",
++            width,
++            height,
++            (refresh_mhz + 500) / 1000
++        );
++        let output = Output::new(
++            name.clone(),
++            PhysicalProperties {
++                size: (0, 0).into(),
++                subpixel: Subpixel::Unknown,
++                make: "COSMIC".to_string(),
++                model,
++                serial_number: name,
++            },
++        );
++
++        let preferred = OutputMode {
++            size: (width as i32, height as i32).into(),
++            refresh: refresh_mhz as i32,
++        };
++        output.add_mode(preferred);
++        for &(w, h, r) in STANDARD_MODES {
++            let mode = OutputMode {
++                size: (w, h).into(),
++                refresh: r,
++            };
++            if mode != preferred {
++                output.add_mode(mode);
++            }
++        }
++        output.set_preferred(preferred);
++        output.change_current_state(
++            Some(preferred),
++            Some(Transform::Normal),
++            Some(Scale::Fractional(1.0)),
++            Some(Point::from((position.0 as i32, position.1 as i32))),
++        );
++
++        output.user_data().insert_if_missing(|| {
++            RefCell::new(OutputConfig {
++                mode: ((width as i32, height as i32), Some(refresh_mhz)),
++                position,
++                scale: 1.0,
++                vrr: AdaptiveSync::Disabled,
++                enabled: OutputState::Enabled,
++                ..Default::default()
++            })
++        });
++        output.set_adaptive_sync_support(Some(VrrSupport::NotSupported));
++        output.set_adaptive_sync(AdaptiveSync::Disabled);
++
++        let damage_tracker = OutputDamageTracker::from_output(&output);
++        Ok(Self {
++            output,
++            damage_tracker,
++            screen_filter_state: ScreenFilterStorage {
++                filter: screen_filter,
++                state: None,
++            },
++            offscreen: None,
++            loop_handle,
++            render_timer: None,
++            last_render: None,
++            dirty: false,
++            frame_seq: 0,
++            dpms: true,
++            enabled: true,
++        })
++    }
++
++    pub fn get_dpms(&self) -> bool {
++        self.dpms
++    }
++
++    pub fn set_dpms(&mut self, on: bool) {
++        if self.dpms == on {
++            return;
++        }
++        self.dpms = on;
++        if on {
++            self.schedule_render();
++        } else {
++            self.pause();
++        }
++    }
++
++    pub fn set_screen_filter(&mut self, filter: ScreenFilter) {
++        self.screen_filter_state.filter = filter;
++        self.schedule_render();
++    }
++
++    pub fn pause(&mut self) {
++        if let Some(token) = self.render_timer.take() {
++            self.loop_handle.remove(token);
++        }
++    }
++
++    pub fn resume(&mut self) {
++        if self.enabled && self.dpms {
++            self.schedule_render();
++        }
++    }
++
++    pub fn apply_config(&mut self, test_only: bool) -> Result<()> {
++        let output_config = CompOutputConfig(self.output.config());
++        let mode = output_config.output_mode();
++        let enabled = output_config.0.enabled != OutputState::Disabled;
++        if mode.size.w < MIN_DIMENSION as i32
++            || mode.size.h < MIN_DIMENSION as i32
++            || mode.size.w > MAX_DIMENSION as i32
++            || mode.size.h > MAX_DIMENSION as i32
++        {
++            bail!(
++                "Invalid virtual output resolution {}x{}",
++                mode.size.w,
++                mode.size.h
++            );
++        }
++        drop(output_config);
++
++        if test_only {
++            return Ok(());
++        }
++
++        // Ensure custom modes requested via output_configuration exist on the wl_output.
++        if !self.output.modes().contains(&mode) {
++            self.output.add_mode(mode);
++        }
++        self.output.set_adaptive_sync(AdaptiveSync::Disabled);
++
++        let was_enabled = self.enabled;
++        self.enabled = enabled;
++        if !enabled {
++            self.pause();
++        } else if !was_enabled || self.offscreen.is_none() {
++            self.schedule_render();
++        }
++
++        Ok(())
++    }
++
++    fn frame_interval(&self) -> Duration {
++        let refresh_mhz = self
++            .output
++            .current_mode()
++            .map(|m| m.refresh.max(MIN_REFRESH_MHZ as i32) as f64)
++            .unwrap_or(DEFAULT_REFRESH_MHZ as f64);
++        Duration::from_secs_f64(1_000.0 / refresh_mhz)
++    }
++
++    pub fn schedule_render(&mut self) {
++        if !self.enabled || !self.dpms {
++            return;
++        }
++        self.dirty = true;
++        if self.render_timer.is_some() {
++            return;
++        }
++
++        let interval = self.frame_interval();
++        let delay = match self.last_render {
++            Some(last) => interval.saturating_sub(last.elapsed()),
++            None => Duration::ZERO,
++        };
++        let timer = if delay.is_zero() {
++            Timer::immediate()
++        } else {
++            Timer::from_duration(delay)
++        };
++
++        let name = self.output.name();
++        match self.loop_handle.insert_source(timer, move |_, _, state| {
++            state.render_virtual_output(&name);
++            TimeoutAction::Drop
++        }) {
++            Ok(token) => self.render_timer = Some(token),
++            Err(err) => error!(?err, "Failed to schedule virtual output render timer"),
++        }
++    }
++
++    fn render_with_renderer<R>(
++        &mut self,
++        gpu: Option<&DrmNode>,
++        renderer: &mut R,
++        common: &mut Common,
++    ) -> Result<()>
++    where
++        R: AsGlowRenderer,
++        R::TextureId: Send + Clone + 'static,
++        CosmicElement<R>: RenderElement<R>,
++        CosmicMappedRenderElement<R>: RenderElement<R>,
++        WorkspaceRenderElement<R>: RenderElement<R>,
++    {
++        if !self.enabled || !self.dpms {
++            return Ok(());
++        }
++
++        let Some(mode) = self.output.current_mode() else {
++            return Ok(());
++        };
++        let buffer_size = mode.size.to_logical(1).to_buffer(1, Transform::Normal);
++        if buffer_size.w <= 0 || buffer_size.h <= 0 {
++            return Ok(());
++        }
++
++        let render_source = self
++            .output
++            .mirroring()
++            .unwrap_or_else(|| self.output.clone());
++
++        let ctx_id = renderer.glow_renderer().context_id();
++        let mut age = 1usize;
++        self.offscreen
++            .take_if(|(id, rb)| *id != ctx_id || rb.size() != buffer_size);
++        if self.offscreen.is_none() {
++            let rb = Offscreen::<GlesRenderbuffer>::create_buffer(
++                renderer,
++                Fourcc::Abgr8888,
++                buffer_size,
++            )
++            .map_err(|err| anyhow!("Failed to create virtual offscreen buffer: {err:?}"))?;
++            self.offscreen = Some((ctx_id, rb));
++            age = 0;
++        }
++
++        let (_, rb) = self.offscreen.as_mut().unwrap();
++        let mut fb = renderer
++            .bind(rb)
++            .map_err(|err| anyhow!("Failed to bind virtual offscreen buffer: {err:?}"))?;
++
++        match render::render_output(
++            gpu,
++            renderer,
++            &mut fb,
++            &mut self.damage_tracker,
++            age,
++            &common.shell,
++            common.clock.now(),
++            &render_source,
++            CursorMode::All,
++            &mut self.screen_filter_state,
++            &common.event_loop_handle,
++        ) {
++            Ok(RenderOutputResult { damage, states, .. }) => {
++                drop(fb);
++                self.frame_seq = self.frame_seq.wrapping_add(1);
++                if render_source == self.output {
++                    common.send_frames(&self.output, Some(self.frame_seq));
++                    common.update_primary_output(&self.output, &states);
++                    common.send_dmabuf_feedback(&self.output, &states, |_| None);
++                    if damage.is_some() {
++                        let mut feedback = common
++                            .shell
++                            .read()
++                            .take_presentation_feedback(&self.output, &states);
++                        feedback.presented(
++                            common.clock.now(),
++                            Refresh::Fixed(self.frame_interval()),
++                            0,
++                            wp_presentation_feedback::Kind::empty(),
++                        );
++                    }
++                }
++                Ok(())
++            }
++            Err(err) => {
++                drop(fb);
++                self.offscreen = None;
++                Err(anyhow!("Virtual output rendering failed: {err:?}"))
++            }
++        }
++    }
++}
++
++pub fn validate_mode(width: u32, height: u32, refresh_mhz: u32) -> Result<(u32, u32, u32)> {
++    if !(MIN_DIMENSION..=MAX_DIMENSION).contains(&width)
++        || !(MIN_DIMENSION..=MAX_DIMENSION).contains(&height)
++    {
++        bail!(
++            "Invalid virtual display dimensions {}x{} (must be between {} and {})",
++            width,
++            height,
++            MIN_DIMENSION,
++            MAX_DIMENSION
++        );
++    }
++    let refresh_mhz = if refresh_mhz == 0 {
++        DEFAULT_REFRESH_MHZ
++    } else if (MIN_REFRESH_MHZ..=MAX_REFRESH_MHZ).contains(&refresh_mhz) {
++        refresh_mhz
++    } else {
++        bail!(
++            "Invalid refresh rate {} mHz (must be between {} and {})",
++            refresh_mhz,
++            MIN_REFRESH_MHZ,
++            MAX_REFRESH_MHZ
++        );
++    };
++    Ok((width, height, refresh_mhz))
++}
++
++/// Parse `COSMIC_VIRTUAL_OUTPUTS` specs like:
++/// - `1920x1080`
++/// - `2560x1440@120`
++/// - `VIRTUAL-TABLET:2560x1600@60,1920x1080@60`
++pub fn parse_virtual_outputs_spec(spec: &str) -> Vec<(Option<String>, u32, u32, u32)> {
++    let mut parsed = Vec::new();
++    for entry in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
++        let (name, mode_part) = match entry.split_once(':') {
++            Some((n, rest)) if !n.trim().is_empty() => (Some(n.trim().to_string()), rest.trim()),
++            _ => (None, entry),
++        };
++        let (size_part, refresh_mhz) = match mode_part.split_once('@') {
++            Some((sz, hz)) => {
++                let hz_val: f64 = match hz.trim().parse() {
++                    Ok(v) if v > 0.0 => v,
++                    _ => {
++                        warn!(entry, "Ignoring invalid refresh rate in COSMIC_VIRTUAL_OUTPUTS");
++                        continue;
++                    }
++                };
++                // Allow specifying either Hz (e.g. 60, 120, 59.94) or mHz (e.g. 60000)
++                let mhz = if hz_val >= 1000.0 {
++                    hz_val.round() as u32
++                } else {
++                    (hz_val * 1000.0).round() as u32
++                };
++                (sz.trim(), mhz)
++            }
++            None => (mode_part, DEFAULT_REFRESH_MHZ),
++        };
++        let Some((w_str, h_str)) = size_part.split_once('x').or_else(|| size_part.split_once('X'))
++        else {
++            warn!(entry, "Ignoring malformed entry in COSMIC_VIRTUAL_OUTPUTS");
++            continue;
++        };
++        let (Ok(w), Ok(h)) = (w_str.trim().parse::<u32>(), h_str.trim().parse::<u32>()) else {
++            warn!(entry, "Ignoring non-numeric size in COSMIC_VIRTUAL_OUTPUTS");
++            continue;
++        };
++        match validate_mode(w, h, refresh_mhz) {
++            Ok((w, h, r)) => parsed.push((name, w, h, r)),
++            Err(err) => warn!(entry, ?err, "Ignoring invalid COSMIC_VIRTUAL_OUTPUTS entry"),
++        }
++    }
++    parsed
++}
++
++pub fn default_headless_spec() -> (Option<String>, u32, u32, u32) {
++    (None, DEFAULT_WIDTH, DEFAULT_HEIGHT, DEFAULT_REFRESH_MHZ)
++}
++
++pub fn setup_virtual_outputs_channel(
++    handle: &LoopHandle<'static, State>,
++) -> Sender<VirtualOutputRequest> {
++    let (sender, channel) = channel::<VirtualOutputRequest>();
++    handle
++        .insert_source(channel, |event, _, state| {
++            let Event::Msg(req) = event else {
++                return;
++            };
++            match req {
++                VirtualOutputRequest::Create {
++                    name,
++                    width,
++                    height,
++                    refresh_mhz,
++                    reply,
++                } => {
++                    let res = state
++                        .add_virtual_output(name, width, height, refresh_mhz)
++                        .map_err(|err| format!("{err:#}"));
++                    reply.send(res);
++                }
++                VirtualOutputRequest::Remove { name, reply } => {
++                    let res = state
++                        .remove_virtual_output(&name)
++                        .map_err(|err| format!("{err:#}"));
++                    reply.send(res);
++                }
++                VirtualOutputRequest::List { reply } => {
++                    reply.send(state.list_virtual_outputs());
++                }
++                VirtualOutputRequest::Focus { name, reply } => {
++                    let res = state
++                        .focus_output_by_name(&name)
++                        .map_err(|err| format!("{err:#}"));
++                    reply.send(res);
++                }
++                VirtualOutputRequest::SetDpms { name, on, reply } => {
++                    let res = state
++                        .set_output_dpms_by_name(&name, on)
++                        .map_err(|err| format!("{err:#}"));
++                    reply.send(res);
++                }
++                VirtualOutputRequest::GetDpms { name, reply } => {
++                    let res = state
++                        .get_output_dpms_by_name(&name)
++                        .map_err(|err| format!("{err:#}"));
++                    reply.send(res);
++                }
++            }
++        })
++        .expect("Failed to register virtual output request channel");
++    sender
++}
++
++impl State {
++    pub(super) fn create_virtual_output_unconfigured(
++        &mut self,
++        name: Option<String>,
++        width: u32,
++        height: u32,
++        refresh_mhz: u32,
++    ) -> Result<Output> {
++        let position_x = self.common.shell.read().global_space().size.w.max(0) as u32;
++        let screen_filter = self.common.config.dynamic_conf.screen_filter().clone();
++        let loop_handle = self.common.event_loop_handle.clone();
++
++        let kms = match &mut self.backend {
++            BackendData::Kms(kms) => kms,
++            _ => bail!("Virtual outputs are only supported on the KMS backend"),
++        };
++
++        let existing_names: Vec<String> = kms
++            .drm_devices
++            .values()
++            .flat_map(|d| d.inner.outputs.values().map(Output::name))
++            .chain(kms.virtual_outputs.keys().cloned())
++            .collect();
++
++        let final_name = if let Some(requested) = name {
++            if requested.is_empty()
++                || requested.chars().any(|c| c.is_whitespace() || c == ':')
++            {
++                bail!("Invalid virtual output name: {:?}", requested);
++            }
++            if existing_names.iter().any(|n| n == &requested) {
++                bail!("An output named '{}' already exists", requested);
++            }
++            requested
++        } else {
++            loop {
++                kms.next_virtual_id = kms.next_virtual_id.wrapping_add(1).max(1);
++                let candidate = format!("VIRTUAL-{}", kms.next_virtual_id);
++                if !existing_names.iter().any(|n| n == &candidate) {
++                    break candidate;
++                }
++            }
++        };
++
++        let vo = VirtualOutput::new(
++            final_name.clone(),
++            width,
++            height,
++            refresh_mhz,
++            (position_x, 0),
++            screen_filter,
++            loop_handle,
++        )?;
++        let output = vo.output.clone();
++        kms.virtual_outputs.insert(final_name.clone(), vo);
++        self.common
++            .output_configuration_state
++            .add_heads(std::iter::once(&output));
++        info!(name = %final_name, width, height, refresh_mhz, "Created virtual output");
++        Ok(output)
++    }
++
++    pub fn add_virtual_output(
++        &mut self,
++        name: Option<String>,
++        width: u32,
++        height: u32,
++        refresh_mhz: u32,
++    ) -> Result<String> {
++        let output =
++            self.create_virtual_output_unconfigured(name, width, height, refresh_mhz)?;
++        let created_name = output.name();
++
++        if let BackendData::Kms(kms) = &mut self.backend {
++            if let Err(err) = kms.refresh_used_devices() {
++                warn!(?err, "Failed to refresh GPU devices for virtual output");
++            }
++        }
++
++        if let Err(err) = self.refresh_output_config() {
++            warn!(?err, "Failed to refresh output config after creating virtual output");
++            let _ = self.remove_virtual_output(&created_name);
++            return Err(err).context("Failed to activate virtual output");
++        }
++
++        crate::libei::refresh_absolute_pointer_regions(self);
++        OutputPowerState::refresh(self);
++        self.backend.schedule_render(&output);
++        Ok(created_name)
++    }
++
++    pub fn remove_virtual_output(&mut self, name: &str) -> Result<()> {
++        let output = {
++            let kms = match &mut self.backend {
++                BackendData::Kms(kms) => kms,
++                _ => bail!("Virtual outputs are only supported on the KMS backend"),
++            };
++
++            if !kms.virtual_outputs.contains_key(name) {
++                bail!("No virtual output named '{}'", name);
++            }
++
++            let total_enabled = kms
++                .drm_devices
++                .values()
++                .flat_map(|d| d.inner.outputs.values())
++                .chain(kms.virtual_outputs.values().map(|v| &v.output))
++                .filter(|o| o.is_enabled())
++                .count();
++            let removing_enabled = kms
++                .virtual_outputs
++                .get(name)
++                .is_some_and(|v| v.output.is_enabled());
++            if removing_enabled && total_enabled <= 1 {
++                bail!("Cannot remove the last remaining enabled output");
++            }
++
++            kms.virtual_outputs
++                .shift_remove(name)
++                .map(|vo| vo.output.clone())
++                .ok_or_else(|| anyhow!("No virtual output named '{}'", name))?
++        };
++
++        self.common
++            .output_configuration_state
++            .remove_heads(std::iter::once(&output));
++        self.common.remove_output(&output);
++
++        if let Err(err) = self.refresh_output_config() {
++            warn!(?err, "Failed to refresh output config after removing virtual output");
++        }
++
++        crate::libei::refresh_absolute_pointer_regions(self);
++        OutputPowerState::refresh(self);
++        info!(name = %name, "Removed virtual output");
++        Ok(())
++    }
++
++    pub fn list_virtual_outputs(&self) -> Vec<(String, u32, u32, u32)> {
++        let BackendData::Kms(kms) = &self.backend else {
++            return Vec::new();
++        };
++        kms.virtual_outputs
++            .values()
++            .map(|vo| {
++                let mode = vo.output.current_mode().unwrap_or(OutputMode {
++                    size: (0, 0).into(),
++                    refresh: 0,
++                });
++                (
++                    vo.output.name(),
++                    mode.size.w.max(0) as u32,
++                    mode.size.h.max(0) as u32,
++                    mode.refresh.max(0) as u32,
++                )
++            })
++            .collect()
++    }
++
++    pub fn focus_output_by_name(&mut self, name: &str) -> Result<()> {
++        let shell = self.common.shell.read();
++        let output = shell
++            .outputs()
++            .find(|o| o.name() == name)
++            .cloned()
++            .ok_or_else(|| anyhow!("No active output named '{}'", name))?;
++        let seat = shell.seats.last_active().clone();
++        drop(shell);
++        seat.set_active_output(&output);
++        Ok(())
++    }
++
++    pub fn set_output_dpms_by_name(&mut self, name: &str, on: bool) -> Result<()> {
++        let output = self
++            .backend
++            .lock()
++            .all_outputs()
++            .into_iter()
++            .find(|o| o.name() == name)
++            .ok_or_else(|| anyhow!("No output named '{}'", name))?;
++        self.set_dpms(&output, on);
++        OutputPowerState::refresh(self);
++        Ok(())
++    }
++
++    pub fn get_output_dpms_by_name(&mut self, name: &str) -> Result<bool> {
++        let output = self
++            .backend
++            .lock()
++            .all_outputs()
++            .into_iter()
++            .find(|o| o.name() == name)
++            .ok_or_else(|| anyhow!("No output named '{}'", name))?;
++        self.get_dpms(&output)
++            .ok_or_else(|| anyhow!("Output '{}' does not expose DPMS state", name))
++    }
++
++    pub(super) fn render_virtual_output(&mut self, name: &str) {
++        let BackendData::Kms(kms) = &mut self.backend else {
++            return;
++        };
++
++        if !kms.session.is_active() {
++            if let Some(vo) = kms.virtual_outputs.get_mut(name) {
++                vo.render_timer = None;
++            }
++            return;
++        }
++
++        let Some(vo) = kms.virtual_outputs.get_mut(name) else {
++            return;
++        };
++        vo.render_timer = None;
++        vo.dirty = false;
++        vo.last_render = Some(Instant::now());
++
++        let primary_node = *kms.primary_node.read().unwrap();
++        let render_result = if let Some(node) = primary_node {
++            match kms.api.single_renderer(&node) {
++                Ok(mut renderer) => vo.render_with_renderer(Some(&node), &mut renderer, &mut self.common),
++                Err(err) => Err(anyhow!("Failed to acquire GPU renderer for virtual output: {err:?}")),
++            }
++        } else if let Some(renderer) = kms.software_renderer.as_mut() {
++            vo.render_with_renderer(None, renderer, &mut self.common)
++        } else {
++            warn!(name, "No GPU or software renderer available for virtual output");
++            Ok(())
++        };
++
++        if let Err(err) = render_result {
++            warn!(name, ?err, "Virtual output render error");
++        }
++
++        let animations_going = self.common.shell.read().animations_going();
++        if (animations_going || vo.dirty) && vo.enabled && vo.dpms {
++            vo.schedule_render();
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn parses_virtual_output_env_specs() {
++        let specs =
++            parse_virtual_outputs_spec("1920x1080, 2560x1440@120, TABLET:2560x1600@59.94");
++        assert_eq!(
++            specs,
++            vec![
++                (None, 1920, 1080, 60_000),
++                (None, 2560, 1440, 120_000),
++                (Some("TABLET".to_string()), 2560, 1600, 59_940),
++            ]
++        );
++    }
++
++    #[test]
++    fn skips_invalid_specs() {
++        let specs = parse_virtual_outputs_spec("bad,10x10,1920x1080@0,1280x720@60000");
++        assert_eq!(specs, vec![(None, 1280, 720, 60_000)]);
++    }
++}
+diff --git a/src/dbus/mod.rs b/src/dbus/mod.rs
+index 89204d0..dff7fad 100644
+--- a/src/dbus/mod.rs
++++ b/src/dbus/mod.rs
+@@ -20,6 +20,7 @@ pub mod ei;
+ pub mod logind;
+ mod name_owners;
+ mod power;
++pub mod virtual_output;
+ 
+ #[derive(Clone, Debug)]
+ pub struct DBusState(Rc<DBusStateInner>);
+@@ -33,6 +34,8 @@ struct DBusStateInner {
+     a11y_keyboard_monitor: RefCell<Option<a11y_keyboard_monitor::A11yKeyboardMonitorState>>,
+     ei_state: RefCell<Option<ei::EiState>>,
+     ei_sender: Arc<Mutex<Option<calloop::channel::Sender<crate::libei::EiRequest>>>>,
++    virtual_output_state: RefCell<Option<virtual_output::VirtualOutputDbusState>>,
++    virtual_output_sender: virtual_output::VirtualOutputSender,
+ }
+ 
+ impl DBusState {
+@@ -48,6 +51,8 @@ impl DBusState {
+             a11y_keyboard_monitor: RefCell::new(None),
+             ei_state: RefCell::new(None),
+             ei_sender: Arc::new(Mutex::new(None)),
++            virtual_output_state: RefCell::new(None),
++            virtual_output_sender: Arc::new(Mutex::new(None)),
+         }));
+         evlh.insert_source(source, |_, _, _| {}).unwrap();
+         let state_clone = state.clone();
+@@ -79,6 +84,13 @@ impl DBusState {
+         *self.0.ei_sender.lock().unwrap() = Some(sender);
+     }
+ 
++    pub fn set_virtual_output_sender(
++        &self,
++        sender: calloop::channel::Sender<virtual_output::VirtualOutputRequest>,
++    ) {
++        *self.0.virtual_output_sender.lock().unwrap() = Some(sender);
++    }
++
+     // TODO Lazy async init when we don't have anything blocking main thread
+     async fn session_conn(&self) -> zbus::Result<&zbus::Connection> {
+         self.0.session_conn.as_ref().map_err(|err| err.clone())
+@@ -107,6 +119,13 @@ async fn init_session(state: &DBusState) -> zbus::Result<()> {
+     )
+     .await?;
+     *state.0.ei_state.borrow_mut() = Some(ei_state);
++    let vo_state = virtual_output::VirtualOutputDbusState::new(
++        conn,
++        state.0.virtual_output_sender.clone(),
++        state.0.ei_sender.clone(),
++    )
++    .await?;
++    *state.0.virtual_output_state.borrow_mut() = Some(vo_state);
+     Ok(())
+ }
+ 
+diff --git a/src/dbus/virtual_output.rs b/src/dbus/virtual_output.rs
+new file mode 100644
+index 0000000..90fda04
+--- /dev/null
++++ b/src/dbus/virtual_output.rs
+@@ -0,0 +1,301 @@
++// SPDX-License-Identifier: GPL-3.0-only
++
++use std::{
++    future::Future,
++    os::unix::net::UnixStream,
++    pin::Pin,
++    sync::{Arc, Mutex},
++    task::{Context, Poll, Waker},
++};
++
++use smithay::reexports::calloop;
++
++/// Minimal zero-dependency async oneshot channel for replying from the calloop
++/// event loop back to a zbus async method handler.
++#[derive(Debug)]
++struct OneshotState<T> {
++    value: Option<T>,
++    waker: Option<Waker>,
++    closed: bool,
++}
++
++#[derive(Debug)]
++pub struct OneshotSender<T>(Arc<Mutex<OneshotState<T>>>);
++
++pub struct OneshotReceiver<T>(Arc<Mutex<OneshotState<T>>>);
++
++pub fn oneshot<T>() -> (OneshotSender<T>, OneshotReceiver<T>) {
++    let state = Arc::new(Mutex::new(OneshotState {
++        value: None,
++        waker: None,
++        closed: false,
++    }));
++    (OneshotSender(state.clone()), OneshotReceiver(state))
++}
++
++impl<T> OneshotSender<T> {
++    pub fn send(self, value: T) {
++        let mut guard = self.0.lock().unwrap();
++        guard.value = Some(value);
++        if let Some(waker) = guard.waker.take() {
++            waker.wake();
++        }
++    }
++}
++
++impl<T> Drop for OneshotSender<T> {
++    fn drop(&mut self) {
++        let mut guard = self.0.lock().unwrap();
++        guard.closed = true;
++        if let Some(waker) = guard.waker.take() {
++            waker.wake();
++        }
++    }
++}
++
++impl<T> Future for OneshotReceiver<T> {
++    type Output = Result<T, ()>;
++
++    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
++        let mut guard = self.0.lock().unwrap();
++        if let Some(val) = guard.value.take() {
++            Poll::Ready(Ok(val))
++        } else if guard.closed {
++            Poll::Ready(Err(()))
++        } else {
++            guard.waker = Some(cx.waker().clone());
++            Poll::Pending
++        }
++    }
++}
++
++#[derive(Debug)]
++pub enum VirtualOutputRequest {
++    Create {
++        name: Option<String>,
++        width: u32,
++        height: u32,
++        refresh_mhz: u32,
++        reply: OneshotSender<Result<String, String>>,
++    },
++    Remove {
++        name: String,
++        reply: OneshotSender<Result<(), String>>,
++    },
++    List {
++        reply: OneshotSender<Vec<(String, u32, u32, u32)>>,
++    },
++    Focus {
++        name: String,
++        reply: OneshotSender<Result<(), String>>,
++    },
++    SetDpms {
++        name: String,
++        on: bool,
++        reply: OneshotSender<Result<(), String>>,
++    },
++    GetDpms {
++        name: String,
++        reply: OneshotSender<Result<bool, String>>,
++    },
++}
++
++pub type VirtualOutputSender =
++    Arc<Mutex<Option<calloop::channel::Sender<VirtualOutputRequest>>>>;
++
++pub type DirectEiSender = Arc<Mutex<Option<calloop::channel::Sender<crate::libei::EiRequest>>>>;
++
++struct VirtualOutputInterface {
++    sender: VirtualOutputSender,
++    ei_sender: DirectEiSender,
++}
++
++impl VirtualOutputInterface {
++    fn get_sender(&self) -> zbus::fdo::Result<calloop::channel::Sender<VirtualOutputRequest>> {
++        self.sender
++            .lock()
++            .unwrap()
++            .clone()
++            .ok_or_else(|| {
++                zbus::fdo::Error::Failed("Virtual output backend is not initialized".to_string())
++            })
++    }
++}
++
++#[zbus::interface(name = "com.system76.CosmicComp.VirtualOutput")]
++impl VirtualOutputInterface {
++    /// Dynamically create a virtual display with an auto-generated name (e.g. `VIRTUAL-1`).
++    /// Pass `refresh_mhz = 0` to default to 60 Hz (60000 mHz).
++    async fn create_output(
++        &self,
++        width: u32,
++        height: u32,
++        refresh_mhz: u32,
++    ) -> zbus::fdo::Result<String> {
++        let sender = self.get_sender()?;
++        let (tx, rx) = oneshot();
++        sender
++            .send(VirtualOutputRequest::Create {
++                name: None,
++                width,
++                height,
++                refresh_mhz,
++                reply: tx,
++            })
++            .map_err(|err| zbus::fdo::Error::Failed(format!("Failed to queue request: {err}")))?;
++        match rx.await {
++            Ok(Ok(name)) => Ok(name),
++            Ok(Err(err)) => Err(zbus::fdo::Error::Failed(err)),
++            Err(()) => Err(zbus::fdo::Error::Failed(
++                "Compositor dropped virtual output request".to_string(),
++            )),
++        }
++    }
++
++    /// Dynamically create a virtual display with a custom name (e.g. `VIRTUAL-SUNSHINE`).
++    async fn create_named_output(
++        &self,
++        name: String,
++        width: u32,
++        height: u32,
++        refresh_mhz: u32,
++    ) -> zbus::fdo::Result<String> {
++        let sender = self.get_sender()?;
++        let (tx, rx) = oneshot();
++        sender
++            .send(VirtualOutputRequest::Create {
++                name: (!name.is_empty()).then_some(name),
++                width,
++                height,
++                refresh_mhz,
++                reply: tx,
++            })
++            .map_err(|err| zbus::fdo::Error::Failed(format!("Failed to queue request: {err}")))?;
++        match rx.await {
++            Ok(Ok(name)) => Ok(name),
++            Ok(Err(err)) => Err(zbus::fdo::Error::Failed(err)),
++            Err(()) => Err(zbus::fdo::Error::Failed(
++                "Compositor dropped virtual output request".to_string(),
++            )),
++        }
++    }
++
++    /// Remove a previously created virtual display by name.
++    async fn remove_output(&self, name: String) -> zbus::fdo::Result<()> {
++        let sender = self.get_sender()?;
++        let (tx, rx) = oneshot();
++        sender
++            .send(VirtualOutputRequest::Remove { name, reply: tx })
++            .map_err(|err| zbus::fdo::Error::Failed(format!("Failed to queue request: {err}")))?;
++        match rx.await {
++            Ok(Ok(())) => Ok(()),
++            Ok(Err(err)) => Err(zbus::fdo::Error::Failed(err)),
++            Err(()) => Err(zbus::fdo::Error::Failed(
++                "Compositor dropped virtual output request".to_string(),
++            )),
++        }
++    }
++
++    /// List active virtual displays as `(name, width, height, refresh_mhz)` tuples.
++    async fn list_outputs(&self) -> zbus::fdo::Result<Vec<(String, u32, u32, u32)>> {
++        let sender = self.get_sender()?;
++        let (tx, rx) = oneshot();
++        sender
++            .send(VirtualOutputRequest::List { reply: tx })
++            .map_err(|err| zbus::fdo::Error::Failed(format!("Failed to queue request: {err}")))?;
++        match rx.await {
++            Ok(outputs) => Ok(outputs),
++            Err(()) => Err(zbus::fdo::Error::Failed(
++                "Compositor dropped virtual output request".to_string(),
++            )),
++        }
++    }
++
++    /// Focus the output named `name` on the active seat so newly launched windows open on it.
++    async fn focus_output(&self, name: String) -> zbus::fdo::Result<()> {
++        let sender = self.get_sender()?;
++        let (tx, rx) = oneshot();
++        sender
++            .send(VirtualOutputRequest::Focus { name, reply: tx })
++            .map_err(|err| zbus::fdo::Error::Failed(format!("Failed to queue request: {err}")))?;
++        match rx.await {
++            Ok(Ok(())) => Ok(()),
++            Ok(Err(err)) => Err(zbus::fdo::Error::Failed(err)),
++            Err(()) => Err(zbus::fdo::Error::Failed(
++                "Compositor dropped virtual output request".to_string(),
++            )),
++        }
++    }
++
++    /// Power an output on or off via compositor DPMS.
++    async fn set_output_dpms(&self, name: String, on: bool) -> zbus::fdo::Result<()> {
++        let sender = self.get_sender()?;
++        let (tx, rx) = oneshot();
++        sender
++            .send(VirtualOutputRequest::SetDpms {
++                name,
++                on,
++                reply: tx,
++            })
++            .map_err(|err| zbus::fdo::Error::Failed(format!("Failed to queue request: {err}")))?;
++        match rx.await {
++            Ok(Ok(())) => Ok(()),
++            Ok(Err(err)) => Err(zbus::fdo::Error::Failed(err)),
++            Err(()) => Err(zbus::fdo::Error::Failed(
++                "Compositor dropped virtual output request".to_string(),
++            )),
++        }
++    }
++
++    /// Query whether an output is currently powered on via DPMS.
++    async fn get_output_dpms(&self, name: String) -> zbus::fdo::Result<bool> {
++        let sender = self.get_sender()?;
++        let (tx, rx) = oneshot();
++        sender
++            .send(VirtualOutputRequest::GetDpms { name, reply: tx })
++            .map_err(|err| zbus::fdo::Error::Failed(format!("Failed to queue request: {err}")))?;
++        match rx.await {
++            Ok(Ok(on)) => Ok(on),
++            Ok(Err(err)) => Err(zbus::fdo::Error::Failed(err)),
++            Err(()) => Err(zbus::fdo::Error::Failed(
++                "Compositor dropped virtual output request".to_string(),
++            )),
++        }
++    }
++
++    /// Open a direct libei sender socket (bitmask: 1=keyboard, 2=pointer, 4=touchscreen)
++    /// for headless / streaming input injection without a portal dialog.
++    async fn get_ei_socket(&self, device_types: u32) -> zbus::fdo::Result<zbus::OwnedFd> {
++        let (comp_stream, client_stream) = UnixStream::pair().map_err(|err| {
++            zbus::fdo::Error::Failed(format!("Failed to create EI socket pair: {err}"))
++        })?;
++        {
++            let guard = self.ei_sender.lock().unwrap();
++            let sender = guard
++                .as_ref()
++                .ok_or_else(|| zbus::fdo::Error::Failed("EI sender not available".to_string()))?;
++            sender.send((comp_stream, device_types)).map_err(|err| {
++                zbus::fdo::Error::Failed(format!("Failed to hand off EI socket: {err}"))
++            })?;
++        }
++        Ok(std::os::fd::OwnedFd::from(client_stream).into())
++    }
++}
++
++#[derive(Debug)]
++pub struct VirtualOutputDbusState;
++
++impl VirtualOutputDbusState {
++    pub async fn new(
++        conn: &zbus::Connection,
++        sender: VirtualOutputSender,
++        ei_sender: DirectEiSender,
++    ) -> zbus::Result<Self> {
++        let iface = VirtualOutputInterface { sender, ei_sender };
++        conn.object_server()
++            .at("/com/system76/CosmicComp/VirtualOutput", iface)
++            .await?;
++        conn.request_name("com.system76.CosmicComp").await?;
++        Ok(Self)
++    }
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index f88cf75..b907d07 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -187,6 +187,8 @@ pub fn run(hooks: crate::hooks::Hooks) -> Result<(), Box<dyn Error>> {
+     // Set up the libei sender side before the backend spawns Xwayland.
+     let ei_sender = libei::setup_ei(&event_loop.handle());
+     state.common.dbus_state.set_ei_sender(ei_sender);
++    let vo_sender = backend::kms::virtual_output::setup_virtual_outputs_channel(&event_loop.handle());
++    state.common.dbus_state.set_virtual_output_sender(vo_sender);
+ 
+     // init backend
+     backend::init_backend_auto(&display, &mut event_loop, &mut state)?;
+@@ -271,6 +273,7 @@ pub fn run(hooks: crate::hooks::Hooks) -> Result<(), Box<dyn Error>> {
+                 surface.drop_and_join();
+             }
+         }
++        kms.virtual_outputs.clear();
+     }
+ 
+     // drop eventloop & state before logger
+diff --git a/src/wayland/handlers/dmabuf.rs b/src/wayland/handlers/dmabuf.rs
+index 572fe01..110bc92 100644
+--- a/src/wayland/handlers/dmabuf.rs
++++ b/src/wayland/handlers/dmabuf.rs
+@@ -57,7 +57,7 @@ impl DmabufHandler for State {
+                 f.ended_at.is_none() && f.surface.has_surface(surface, WindowSurfaceType::all())
+             });
+ 
+-        let node = kms.primary_node.read().unwrap().unwrap();
++        let node = (*kms.primary_node.read().unwrap())?;
+         let kms_surface = kms
+             .drm_devices
+             .values()
+diff --git a/src/wayland/handlers/output_power.rs b/src/wayland/handlers/output_power.rs
+index 333aacc..fe80703 100644
+--- a/src/wayland/handlers/output_power.rs
++++ b/src/wayland/handlers/output_power.rs
+@@ -19,6 +19,14 @@ pub fn set_all_surfaces_dpms_on(state: &mut State) {
+             changed = true;
+         }
+     }
++    if let BackendData::Kms(kms_state) = &mut state.backend {
++        for vo in kms_state.virtual_outputs.values_mut() {
++            if !vo.get_dpms() {
++                vo.set_dpms(true);
++                changed = true;
++            }
++        }
++    }
+ 
+     if changed {
+         // Powering an output on because of input is activity. Without this the idle
+@@ -69,14 +77,32 @@ impl OutputPowerHandler for State {
+     }
+ 
+     fn get_dpms(&mut self, output: &Output) -> Option<bool> {
+-        let surface = primary_kms_surface_for_output(self, output)?;
+-        Some(surface.get_dpms())
++        if let Some(surface) = primary_kms_surface_for_output(self, output) {
++            return Some(surface.get_dpms());
++        }
++        if let BackendData::Kms(kms_state) = &self.backend {
++            if let Some(vo) = kms_state
++                .virtual_outputs
++                .values()
++                .find(|v| v.output == *output)
++            {
++                return Some(vo.get_dpms());
++            }
++        }
++        None
+     }
+ 
+     fn set_dpms(&mut self, output: &Output, on: bool) {
+         for surface in kms_surfaces_for_output(self, output) {
+             surface.set_dpms(on);
+         }
++        if let BackendData::Kms(kms_state) = &mut self.backend {
++            for vo in kms_state.virtual_outputs.values_mut().filter(|v| {
++                v.output == *output || v.output.mirroring().as_ref() == Some(output)
++            }) {
++                vo.set_dpms(on);
++            }
++        }
+     }
+ }
+ 
+-- 
+2.53.0
+

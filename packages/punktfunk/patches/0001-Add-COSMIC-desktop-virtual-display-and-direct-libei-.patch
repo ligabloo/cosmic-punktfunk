@@ -1,0 +1,1263 @@
+From bb412c4901b30bf739517dfe850d7286d4862fcf Mon Sep 17 00:00:00 2001
+From: COSMIC Support Patch <patch@local>
+Date: Thu, 26 Nov 2026 21:21:01 -0300
+Subject: [PATCH] Add COSMIC desktop virtual display and direct libei support
+
+---
+ crates/core/punktfunk-core/src/config.rs      |  12 +
+ .../host/pf-inject/src/inject/linux/libei.rs  |  34 ++
+ crates/host/pf-inject/src/lib.rs              |  13 +-
+ crates/host/pf-vdisplay/src/lib.rs            |  25 +-
+ .../pf-vdisplay/src/vdisplay/linux/cosmic.rs  | 545 ++++++++++++++++++
+ .../src/vdisplay/linux/gamescope/takeover.rs  |   1 +
+ .../src/vdisplay/linux/panel_dpms.rs          |  25 +
+ .../host/pf-vdisplay/src/vdisplay/mirror.rs   |   5 +-
+ .../host/pf-vdisplay/src/vdisplay/monitors.rs |   2 +
+ .../host/pf-vdisplay/src/vdisplay/routing.rs  |  17 +-
+ .../host/pf-vdisplay/src/vdisplay/session.rs  |   9 +-
+ .../pf-vdisplay/src/vdisplay/toplevels.rs     |  24 +-
+ .../punktfunk-host/src/gamestream/apps.rs     |   1 +
+ .../punktfunk-host/src/mgmt/tests/display.rs  |   3 +-
+ crates/host/punktfunk-host/src/native.rs      |   6 +
+ .../src/native/stream/pipeline.rs             |   2 +-
+ .../punktfunk-host/src/native/stream/state.rs |   1 +
+ .../host/punktfunk-host/src/session_plan.rs   |   1 +
+ 18 files changed, 708 insertions(+), 18 deletions(-)
+ create mode 100644 crates/host/pf-vdisplay/src/vdisplay/linux/cosmic.rs
+
+diff --git a/crates/core/punktfunk-core/src/config.rs b/crates/core/punktfunk-core/src/config.rs
+index 595ecf7c6..2fece88ba 100644
+--- a/crates/core/punktfunk-core/src/config.rs
++++ b/crates/core/punktfunk-core/src/config.rs
+@@ -141,6 +141,8 @@ pub enum CompositorPref {
+     Umbriel,
+     /// mango, a dwl-based wlroots compositor: named headless outputs over its IPC.
+     Mango,
++    /// COSMIC (`cosmic-comp`): named virtual outputs over D-Bus + direct capture.
++    Cosmic,
+ }
+ 
+ impl CompositorPref {
+@@ -156,6 +158,7 @@ impl CompositorPref {
+             CompositorPref::Niri => 7,
+             CompositorPref::Umbriel => 8,
+             CompositorPref::Mango => 9,
++            CompositorPref::Cosmic => 10,
+         }
+     }
+ 
+@@ -171,6 +174,7 @@ impl CompositorPref {
+             7 => CompositorPref::Niri,
+             8 => CompositorPref::Umbriel,
+             9 => CompositorPref::Mango,
++            10 => CompositorPref::Cosmic,
+             _ => CompositorPref::Auto,
+         }
+     }
+@@ -188,6 +192,7 @@ impl CompositorPref {
+             "niri" | "biri" => CompositorPref::Niri,
+             "umbriel" => CompositorPref::Umbriel,
+             "mango" => CompositorPref::Mango,
++            "cosmic" | "cosmic-comp" => CompositorPref::Cosmic,
+             _ => return None,
+         })
+     }
+@@ -204,6 +209,7 @@ impl CompositorPref {
+             CompositorPref::Niri => "niri",
+             CompositorPref::Umbriel => "umbriel",
+             CompositorPref::Mango => "mango",
++            CompositorPref::Cosmic => "cosmic",
+         }
+     }
+ }
+@@ -1004,6 +1010,7 @@ mod tests {
+             CompositorPref::Niri,
+             CompositorPref::Umbriel,
+             CompositorPref::Mango,
++            CompositorPref::Cosmic,
+         ] {
+             assert_eq!(CompositorPref::from_u8(p.to_u8()), p);
+             assert_eq!(CompositorPref::from_name(p.as_str()), Some(p));
+@@ -1017,9 +1024,14 @@ mod tests {
+             CompositorPref::from_name("biri"),
+             Some(CompositorPref::Niri)
+         );
++        assert_eq!(
++            CompositorPref::from_name("cosmic-comp"),
++            Some(CompositorPref::Cosmic)
++        );
+         assert_eq!(CompositorPref::from_u8(7), CompositorPref::Niri);
+         assert_eq!(CompositorPref::from_u8(8), CompositorPref::Umbriel);
+         assert_eq!(CompositorPref::from_u8(9), CompositorPref::Mango);
++        assert_eq!(CompositorPref::from_u8(10), CompositorPref::Cosmic);
+         assert_eq!(CompositorPref::from_name("nope"), None);
+         // Unknown wire byte degrades to Auto.
+         assert_eq!(CompositorPref::from_u8(200), CompositorPref::Auto);
+diff --git a/crates/host/pf-inject/src/inject/linux/libei.rs b/crates/host/pf-inject/src/inject/linux/libei.rs
+index 211d30228..25c32b931 100644
+--- a/crates/host/pf-inject/src/inject/linux/libei.rs
++++ b/crates/host/pf-inject/src/inject/linux/libei.rs
+@@ -47,6 +47,9 @@ pub enum EiSource {
+     /// KWin's own `org.kde.KWin.EIS.RemoteDesktop` (KWin 6.1+): no portal and no grant. A
+     /// KWin without it gets [`EiSource::Portal`] instead ([`kwin_lacks_eis`]).
+     KwinEis,
++    /// COSMIC's direct `com.system76.CosmicComp.VirtualOutput.GetEiSocket`: no portal dialog.
++    /// Falls back to [`EiSource::Portal`] when running an unpatched `cosmic-comp`.
++    CosmicEis,
+     /// File holding the EIS socket path (gamescope's relayed `LIBEI_SOCKET`). Polled
+     /// until the compositor is listening.
+     SocketPathFile(std::path::PathBuf),
+@@ -254,6 +257,15 @@ async fn connect(source: EiSource) -> Result<Connected> {
+             }
+             Err(e) => return Err(anyhow!("KWin EIS.RemoteDesktop.connectToEIS: {e}")),
+         },
++        EiSource::CosmicEis => match connect_cosmic().await {
++            Ok(fd) => (Keepalive::Socket, UnixStream::from(fd), None, None),
++            Err(e) if kwin_lacks_eis(&e) => {
++                tracing::info!(error = %e, "libei: COSMIC has no direct EIS, asking the RemoteDesktop portal");
++                let (_rd, session, fd) = connect_portal().await?;
++                (Keepalive::Portal(session), UnixStream::from(fd), None, None)
++            }
++            Err(e) => return Err(anyhow!("COSMIC VirtualOutput.GetEiSocket: {e}")),
++        },
+         EiSource::SocketPathFile(file) => {
+             let (stream, hint, socket) = connect_socket_file(&file).await?;
+             eis_socket = Some(socket);
+@@ -349,6 +361,28 @@ const KWIN: &str = "org.kde.KWin";
+ const KWIN_EIS_PATH: &str = "/org/kde/KWin/EIS/RemoteDesktop";
+ const KWIN_EIS: &str = "org.kde.KWin.EIS.RemoteDesktop";
+ 
++const COSMIC: &str = "com.system76.CosmicComp";
++const COSMIC_VO_PATH: &str = "/com/system76/CosmicComp/VirtualOutput";
++const COSMIC_VO_IFACE: &str = "com.system76.CosmicComp.VirtualOutput";
++
++/// Direct EIS fd from patched `cosmic-comp`'s `com.system76.CosmicComp.VirtualOutput.GetEiSocket`.
++async fn connect_cosmic() -> zbus::Result<std::os::fd::OwnedFd> {
++    let conn = pf_portal::session_bus().await?;
++    let devices = eis_devices().bits();
++    let reply = conn
++        .call_method(
++            Some(COSMIC),
++            COSMIC_VO_PATH,
++            Some(COSMIC_VO_IFACE),
++            "GetEiSocket",
++            &(devices,),
++        )
++        .await?;
++    let fd: zbus::zvariant::OwnedFd = reply.body().deserialize()?;
++    tracing::info!("libei: connected to COSMIC's direct EIS (no portal grant)");
++    Ok(std::os::fd::OwnedFd::from(fd))
++}
++
+ /// EIS fd from KWin's own `connectToEIS`, with the cookie its `disconnect` takes. No portal and
+ /// no grant: KWin answers any unsandboxed caller. KWin keeps the context while the returned
+ /// connection's bus name lives.
+diff --git a/crates/host/pf-inject/src/lib.rs b/crates/host/pf-inject/src/lib.rs
+index 262a224b5..50d08d689 100644
+--- a/crates/host/pf-inject/src/lib.rs
++++ b/crates/host/pf-inject/src/lib.rs
+@@ -435,6 +435,9 @@ pub fn default_backend() -> Backend {
+         if c.eq_ignore_ascii_case("umbriel") {
+             return Backend::WlrLayout;
+         }
++        if c.eq_ignore_ascii_case("cosmic") || c.eq_ignore_ascii_case("cosmic-comp") {
++            return Backend::Libei;
++        }
+         // mutter (GNOME) falls through to the desktop check below.
+     }
+     let desktop = pf_host_config::session::current_desktop().unwrap_or_default();
+@@ -446,7 +449,7 @@ pub fn default_backend() -> Backend {
+     } else if d.contains("NIRI") {
+         // Before GNOME: niri may advertise `niri:GNOME`, and serves no libei.
+         Backend::WlrVirtual
+-    } else if d.contains("GNOME") {
++    } else if d.contains("COSMIC") || d.contains("GNOME") {
+         Backend::Libei
+     } else {
+         Backend::WlrVirtual
+@@ -886,6 +889,7 @@ pub use service::InjectorService;
+ enum EisCompositor {
+     Mutter,
+     Kwin,
++    Cosmic,
+     Other,
+ }
+ 
+@@ -893,11 +897,14 @@ enum EisCompositor {
+ /// give, so GNOME uses Mutter's direct `org.gnome.Mutter.RemoteDesktop`, the API of the Mutter
+ /// video backend. A seat host on KWin asks KWin itself: a person's headless session has no
+ /// portal grant, and none may be written into their home. Any other KWin uses the portal.
++/// COSMIC uses our patched `com.system76.CosmicComp.VirtualOutput.GetEiSocket` (falling back
++/// to the portal when absent).
+ #[cfg(target_os = "linux")]
+ fn ei_source_for(seat_host: bool, compositor: EisCompositor) -> libei::EiSource {
+     match compositor {
+         EisCompositor::Mutter => libei::EiSource::MutterEis,
+         EisCompositor::Kwin if seat_host => libei::EiSource::KwinEis,
++        EisCompositor::Cosmic => libei::EiSource::CosmicEis,
+         EisCompositor::Kwin | EisCompositor::Other => libei::EiSource::Portal,
+     }
+ }
+@@ -915,7 +922,9 @@ fn libei_ei_source() -> libei::EiSource {
+     let desktop = pf_host_config::session::current_desktop()
+         .unwrap_or_default()
+         .to_ascii_uppercase();
+-    let compositor = if pinned("mutter") || desktop.contains("GNOME") {
++    let compositor = if pinned("cosmic") || pinned("cosmic-comp") || desktop.contains("COSMIC") {
++        EisCompositor::Cosmic
++    } else if pinned("mutter") || desktop.contains("GNOME") {
+         EisCompositor::Mutter
+     } else if pinned("kwin") || desktop.contains("KDE") {
+         EisCompositor::Kwin
+diff --git a/crates/host/pf-vdisplay/src/lib.rs b/crates/host/pf-vdisplay/src/lib.rs
+index 93d34bc17..fe51c482d 100644
+--- a/crates/host/pf-vdisplay/src/lib.rs
++++ b/crates/host/pf-vdisplay/src/lib.rs
+@@ -125,6 +125,9 @@ pub enum Compositor {
+     /// mango, a dwl-based wlroots compositor: a named headless output over its JSON IPC socket,
+     /// moded over output management and captured directly (no portal).
+     Mango,
++    /// COSMIC (`cosmic-comp`): named virtual outputs over D-Bus, captured directly over
++    /// `ext-image-copy-capture-v1`, input over `libei`.
++    Cosmic,
+     /// The pf-vdisplay IddCx driver — a Windows host's only backend. Never in [`Compositor::all`].
+     Windows,
+     /// A macOS host: a session's own screen is a virtual display where macOS offers one, else
+@@ -165,6 +168,7 @@ impl Compositor {
+                 | Compositor::Niri
+                 | Compositor::Umbriel
+                 | Compositor::Mango
++                | Compositor::Cosmic
+         )
+     }
+ 
+@@ -217,6 +221,7 @@ impl Compositor {
+             Compositor::Niri => "niri",
+             Compositor::Umbriel => "Umbriel",
+             Compositor::Mango => "mango",
++            Compositor::Cosmic => "COSMIC",
+             Compositor::Windows => "Windows virtual display",
+             #[cfg(target_os = "macos")]
+             Compositor::MacOs => "macOS display",
+@@ -234,6 +239,7 @@ impl Compositor {
+             Compositor::Niri => P::Niri,
+             Compositor::Umbriel => P::Umbriel,
+             Compositor::Mango => P::Mango,
++            Compositor::Cosmic => P::Cosmic,
+             Compositor::Windows => P::Windows,
+             // No wire byte names macOS: the Welcome echoes `Auto`.
+             #[cfg(target_os = "macos")]
+@@ -255,12 +261,13 @@ impl Compositor {
+             P::Niri => Compositor::Niri,
+             P::Umbriel => Compositor::Umbriel,
+             P::Mango => Compositor::Mango,
++            P::Cosmic => Compositor::Cosmic,
+             P::Windows => Compositor::Windows,
+         })
+     }
+ 
+     /// Every Linux backend, in stable UI/enumeration order.
+-    pub fn all() -> [Compositor; 8] {
++    pub fn all() -> [Compositor; 9] {
+         [
+             Compositor::Kwin,
+             Compositor::Gamescope,
+@@ -270,6 +277,7 @@ impl Compositor {
+             Compositor::Niri,
+             Compositor::Umbriel,
+             Compositor::Mango,
++            Compositor::Cosmic,
+         ]
+     }
+ }
+@@ -289,7 +297,7 @@ pub fn runs_fractional_rates(backend: &str) -> bool {
+     }
+     matches!(
+         backend,
+-        "wlroots" | "hyprland" | "mutter" | "niri" | "umbriel" | "mango" | "kwin"
++        "wlroots" | "hyprland" | "mutter" | "niri" | "umbriel" | "mango" | "cosmic" | "kwin"
+     )
+ }
+ 
+@@ -328,6 +336,7 @@ pub fn available() -> Vec<Compositor> {
+                         Compositor::Niri => niri::is_available(),
+                         Compositor::Umbriel => umbriel::is_available(),
+                         Compositor::Mango => mango::is_available(),
++                        Compositor::Cosmic => cosmic::is_available(),
+                         Compositor::Windows => false,
+                     }
+             })
+@@ -350,6 +359,7 @@ fn compositor_from_pin(v: &str) -> Option<Compositor> {
+         "niri" | "biri" => Compositor::Niri,
+         "umbriel" => Compositor::Umbriel,
+         "mango" | "mangowm" | "mangowc" => Compositor::Mango,
++        "cosmic" | "cosmic-comp" => Compositor::Cosmic,
+         "wlroots" | "sway" | "wlr" | "river" => Compositor::Wlroots,
+         "mutter" | "gnome" => Compositor::Mutter,
+         "gamescope" => Compositor::Gamescope,
+@@ -427,7 +437,7 @@ pub fn in_use() -> Option<Compositor> {
+ /// There is no working desktop value; name the gamescope route instead.
+ #[cfg(target_os = "linux")]
+ fn unknown_pin_error(v: &str) -> anyhow::Error {
+-    const ACCEPTED: &str = "kwin|wlroots|hyprland|mutter|gamescope|niri|umbriel|mango";
++    const ACCEPTED: &str = "kwin|wlroots|hyprland|mutter|gamescope|niri|umbriel|mango|cosmic";
+     if matches!(
+         v.trim().to_ascii_lowercase().as_str(),
+         "cinnamon" | "muffin"
+@@ -464,6 +474,8 @@ fn compositor_from_xdg(desktop: &str) -> Result<Compositor> {
+         Ok(Compositor::Umbriel)
+     } else if desktop.contains("MANGO") {
+         Ok(Compositor::Mango)
++    } else if desktop.contains("COSMIC") {
++        Ok(Compositor::Cosmic)
+     } else if desktop.contains("KDE") {
+         Ok(Compositor::Kwin)
+     } else if desktop.contains("GNOME") {
+@@ -647,6 +659,7 @@ fn backend(compositor: Compositor) -> Result<Box<dyn VirtualDisplay>> {
+         Compositor::Niri => Ok(Box::new(niri::NiriDisplay::new()?)),
+         Compositor::Umbriel => Ok(Box::<umbriel::UmbrielDisplay>::default()),
+         Compositor::Mango => Ok(Box::<mango::MangoDisplay>::default()),
++        Compositor::Cosmic => Ok(Box::<cosmic::CosmicDisplay>::default()),
+         Compositor::Windows => {
+             anyhow::bail!("the Windows virtual display needs a Windows host")
+         }
+@@ -699,6 +712,8 @@ pub fn probe(compositor: Compositor) -> Result<()> {
+             Compositor::Umbriel => umbriel::probe(),
+             // The IPC socket must answer.
+             Compositor::Mango => mango::probe(),
++            // The COSMIC VirtualOutput D-Bus interface must answer.
++            Compositor::Cosmic => cosmic::probe(),
+             // Spawn / D-Bus / output-on-demand: nothing to pre-check beyond "Linux".
+             Compositor::Gamescope | Compositor::Mutter | Compositor::Wlroots => Ok(()),
+             Compositor::Windows => {
+@@ -1140,6 +1155,10 @@ pub use umbriel::UmbrielIpcMismatch;
+ #[path = "vdisplay/linux/mango/mod.rs"]
+ mod mango;
+ 
++#[cfg(target_os = "linux")]
++#[path = "vdisplay/linux/cosmic.rs"]
++mod cosmic;
++
+ /// One head at a time over `zwlr_output_manager_v1`: Umbriel and mango.
+ #[cfg(target_os = "linux")]
+ #[path = "vdisplay/linux/output_mgmt.rs"]
+diff --git a/crates/host/pf-vdisplay/src/vdisplay/linux/cosmic.rs b/crates/host/pf-vdisplay/src/vdisplay/linux/cosmic.rs
+new file mode 100644
+index 000000000..b45481686
+--- /dev/null
++++ b/crates/host/pf-vdisplay/src/vdisplay/linux/cosmic.rs
+@@ -0,0 +1,545 @@
++//! COSMIC (`cosmic-comp`) virtual-display backend.
++//!
++//! Creates and removes named virtual outputs (`PF-<slot>` / `PF-<pid>-<n>`) over
++//! `cosmic-comp`'s session D-Bus interface (`com.system76.CosmicComp.VirtualOutput`),
++//! enumerates all heads via `zwlr_output_manager_v1` ([`crate::output_mgmt`]), and
++//! captures directly over `ext-image-copy-capture-v1` (`node_id` 0, zero-copy DMA-BUF).
++//! Input injection uses `libei` (`com.system76.CosmicComp.VirtualOutput.GetEiSocket` or
++//! fallback to the RemoteDesktop portal).
++
++use super::{Mode, SessionCastParts, VirtualDisplay, VirtualOutput};
++use crate::hyprland::{head_name, is_managed_output};
++use crate::output_mgmt;
++use crate::topology_journal::{self as journal, Head, Undo};
++use anyhow::{bail, Context, Result};
++use ashpd::zbus;
++use std::sync::Once;
++use std::thread;
++use std::time::{Duration, Instant};
++
++const BUS_NAME: &str = "com.system76.CosmicComp";
++const OBJ_PATH: &str = "/com/system76/CosmicComp/VirtualOutput";
++const IFACE: &str = "com.system76.CosmicComp.VirtualOutput";
++
++/// Bound every D-Bus round-trip so a wedged compositor never pins a session or teardown thread.
++const DBUS_TIMEOUT: Duration = Duration::from_secs(3);
++/// How long `create` waits for the newly created output to appear in `zwlr_output_manager_v1`.
++const MODE_WAIT: Duration = Duration::from_millis(1500);
++
++fn run_dbus<T, F, Fut>(op: &str, f: F) -> Result<T>
++where
++    F: FnOnce(zbus::Connection) -> Fut,
++    Fut: std::future::Future<Output = Result<T>>,
++{
++    let rt = pf_portal::portal_runtime()
++        .map_err(|e| anyhow::anyhow!("open portal runtime for COSMIC D-Bus ({op}): {e}"))?;
++    rt.block_on(async move {
++        let conn = tokio::time::timeout(DBUS_TIMEOUT, pf_portal::session_bus())
++            .await
++            .map_err(|_| anyhow::anyhow!("timed out connecting to session D-Bus ({op})"))?
++            .map_err(|e| anyhow::anyhow!("connect session D-Bus ({op}): {e}"))?;
++        tokio::time::timeout(DBUS_TIMEOUT, f(conn))
++            .await
++            .map_err(|_| anyhow::anyhow!("COSMIC D-Bus {op} timed out after {DBUS_TIMEOUT:?}"))?
++    })
++}
++
++fn list_virtual_outputs_dbus() -> Result<Vec<(String, u32, u32, u32)>> {
++    run_dbus("ListOutputs", |conn| async move {
++        let reply = conn
++            .call_method(Some(BUS_NAME), OBJ_PATH, Some(IFACE), "ListOutputs", &())
++            .await
++            .map_err(|e| {
++                anyhow::anyhow!(
++                    "COSMIC VirtualOutput D-Bus unavailable ({e}) — install a patched cosmic-comp \
++                     with virtual display support"
++                )
++            })?;
++        let out: Vec<(String, u32, u32, u32)> = reply
++            .body()
++            .deserialize()
++            .context("decode ListOutputs reply")?;
++        Ok(out)
++    })
++}
++
++fn create_named_output_dbus(
++    name: &str,
++    width: u32,
++    height: u32,
++    refresh_mhz: u32,
++) -> Result<String> {
++    let name = name.to_string();
++    run_dbus("CreateNamedOutput", |conn| async move {
++        let reply = conn
++            .call_method(
++                Some(BUS_NAME),
++                OBJ_PATH,
++                Some(IFACE),
++                "CreateNamedOutput",
++                &(name, width, height, refresh_mhz),
++            )
++            .await
++            .context("COSMIC CreateNamedOutput failed")?;
++        let created: String = reply
++            .body()
++            .deserialize()
++            .context("decode CreateNamedOutput reply")?;
++        Ok(created)
++    })
++}
++
++fn remove_output_dbus(name: &str) -> Result<()> {
++    let name = name.to_string();
++    run_dbus("RemoveOutput", |conn| async move {
++        conn.call_method(
++            Some(BUS_NAME),
++            OBJ_PATH,
++            Some(IFACE),
++            "RemoveOutput",
++            &(name,),
++        )
++        .await
++        .context("COSMIC RemoveOutput failed")?;
++        Ok(())
++    })
++}
++
++fn focus_output_dbus(name: &str) -> Result<()> {
++    let name = name.to_string();
++    run_dbus("FocusOutput", |conn| async move {
++        conn.call_method(
++            Some(BUS_NAME),
++            OBJ_PATH,
++            Some(IFACE),
++            "FocusOutput",
++            &(name,),
++        )
++        .await
++        .context("COSMIC FocusOutput failed")?;
++        Ok(())
++    })
++}
++
++fn set_output_dpms_dbus(name: &str, on: bool) -> Result<()> {
++    let name = name.to_string();
++    run_dbus("SetOutputDpms", |conn| async move {
++        conn.call_method(
++            Some(BUS_NAME),
++            OBJ_PATH,
++            Some(IFACE),
++            "SetOutputDpms",
++            &(name, on),
++        )
++        .await
++        .context("COSMIC SetOutputDpms failed")?;
++        Ok(())
++    })
++}
++
++fn get_output_dpms_dbus(name: &str) -> Result<bool> {
++    let name = name.to_string();
++    run_dbus("GetOutputDpms", |conn| async move {
++        let reply = conn
++            .call_method(
++                Some(BUS_NAME),
++                OBJ_PATH,
++                Some(IFACE),
++                "GetOutputDpms",
++                &(name,),
++            )
++            .await
++            .context("COSMIC GetOutputDpms failed")?;
++        let on: bool = reply
++            .body()
++            .deserialize()
++            .context("decode GetOutputDpms reply")?;
++        Ok(on)
++    })
++}
++
++/// Stable compositor instance identifier for journaled `RemoveOutput` entries.
++fn instance() -> String {
++    let active = crate::session::detect_active_session();
++    if active.kind == crate::session::ActiveKind::DesktopCosmic {
++        if let Some(pid) = active.compositor_pid {
++            return format!("cosmic-comp:{pid}");
++        }
++    }
++    String::new()
++}
++
++/// True when a COSMIC session is running for this user.
++pub(crate) fn is_available() -> bool {
++    crate::session::detect_active_session().kind == crate::session::ActiveKind::DesktopCosmic
++}
++
++/// Verify that `cosmic-comp` exposes the `com.system76.CosmicComp.VirtualOutput` D-Bus API.
++pub(crate) fn probe() -> Result<()> {
++    list_virtual_outputs_dbus().map(|_| ())
++}
++
++/// Every head `cosmic-comp` advertises via `zwlr_output_manager_v1`.
++pub(crate) fn list_monitors() -> Result<Vec<crate::monitors::PhysicalMonitor>> {
++    let heads = output_mgmt::heads().context("read COSMIC heads via zwlr_output_manager_v1")?;
++    let mut out: Vec<_> = heads
++        .into_iter()
++        .map(|h| {
++            let (width, height, refresh_mhz) = h.mode.unwrap_or((0, 0, 0));
++            crate::monitors::PhysicalMonitor {
++                description: crate::monitors::describe(&h.make, &h.model, &h.name),
++                width,
++                height,
++                refresh_mhz,
++                x: h.x,
++                y: h.y,
++                scale: if h.scale > 0.0 { h.scale } else { 1.0 },
++                primary: false,
++                enabled: h.enabled,
++                managed: is_managed_output(&h.name),
++                connector: h.name,
++            }
++        })
++        .collect();
++    out.sort_by_key(|m| (m.x, m.y, m.connector.clone()));
++    Ok(out)
++}
++
++/// Stream an existing head by direct `ext-image-copy-capture-v1` capture.
++pub(crate) fn stream_existing_output(connector: &str) -> crate::mirror::MirrorStream {
++    tracing::info!(output = %connector, "cosmic: mirroring by direct capture");
++    crate::mirror::MirrorStream {
++        node_id: 0,
++        remote_fd: None,
++        cursor_mode: None,
++        keepalive: Box::new(()),
++    }
++}
++
++/// Focus `name` so new windows open on the streamed virtual display.
++pub(crate) fn focus_output(name: &str) {
++    if let Err(e) = focus_output_dbus(name) {
++        tracing::warn!(output = %name, error = %format!("{e:#}"), "cosmic: output not focused");
++    }
++}
++
++/// Current DPMS state of `name`, or `None` if unreadable.
++pub(crate) fn head_powered(name: &str) -> Option<bool> {
++    get_output_dpms_dbus(name).ok()
++}
++
++/// Power `name` on or off via `SetOutputDpms`. Returns `Ok(true)` when state changed.
++pub(crate) fn set_dpms(name: &str, on: bool) -> Result<bool> {
++    if let Ok(cur) = get_output_dpms_dbus(name) {
++        if cur == on {
++            return Ok(false);
++        }
++    }
++    set_output_dpms_dbus(name, on)?;
++    Ok(true)
++}
++
++/// Darken physical desktop heads for a gamescope `exclusive` stream.
++pub(crate) fn dpms_other_heads(record: impl FnOnce(&[String])) -> Vec<String> {
++    if !is_available() {
++        return Vec::new();
++    }
++    let heads = list_monitors();
++    if let Ok(listed) = &heads {
++        record(&crate::monitors::heads_to_darken(listed, "", &[]));
++    }
++    crate::monitors::dpms_others("cosmic", heads, |n| set_dpms(n, false))
++}
++
++/// Re-light physical heads previously darkened by [`dpms_other_heads`].
++pub(crate) fn relight_heads(names: &[String]) -> Vec<String> {
++    crate::monitors::relight("cosmic", names, |n| set_dpms(n, true))
++}
++
++fn disable_other_heads(keep: &str, pending: &mut Vec<u64>) {
++    let Ok(heads) = list_monitors() else {
++        return;
++    };
++    let to_darken = crate::monitors::heads_to_darken(&heads, keep, &[]);
++    if to_darken.is_empty() {
++        return;
++    }
++    let journal_heads: Vec<Head> = to_darken
++        .iter()
++        .map(|name| Head {
++            name: name.clone(),
++            mode: None,
++            at: None,
++        })
++        .collect();
++    let seq = journal::push("cosmic", Undo::EnableHeads { heads: journal_heads });
++    let mut darkened = Vec::new();
++    for name in &to_darken {
++        match set_dpms(name, false) {
++            Ok(true) => darkened.push(name.clone()),
++            Ok(false) => {}
++            Err(e) => tracing::warn!(
++                output = %name, error = %format!("{e:#}"),
++                "cosmic: physical output not darkened for exclusive topology"
++            ),
++        }
++    }
++    if darkened.is_empty() {
++        journal::done(seq);
++    } else {
++        pending.push(seq);
++    }
++}
++
++fn undo_action(undo: &Undo) -> Result<()> {
++    match undo {
++        Undo::EnableHeads { heads } => {
++            let mut still_dark = Vec::new();
++            for h in heads {
++                if let Err(e) = set_dpms(&h.name, true) {
++                    tracing::warn!(output = %h.name, error = %format!("{e:#}"), "cosmic: output not re-lit");
++                    still_dark.push(h.name.clone());
++                }
++            }
++            if still_dark.is_empty() {
++                Ok(())
++            } else {
++                bail!("{} still off via DPMS", still_dark.join(", "))
++            }
++        }
++        Undo::RemoveOutput { name, instance: inst } => {
++            if journal::foreign_output("cosmic", name, inst, &instance()) {
++                return Ok(());
++            }
++            if listed(name) {
++                remove_output_dbus(name)?;
++            }
++            Ok(())
++        }
++        Undo::Takeover { .. } => bail!("no undo in cosmic for {undo:?}"),
++    }
++}
++
++fn output_owner_pid(name: &str) -> Option<u32> {
++    let (pid, seq) = name.strip_prefix("PF-")?.split_once('-')?;
++    seq.parse::<u32>().ok()?;
++    pid.parse().ok()
++}
++
++fn reclaim_leftovers_once() {
++    static RECLAIMED: Once = Once::new();
++    RECLAIMED.call_once(|| {
++        let Ok(outputs) = list_virtual_outputs_dbus() else {
++            return;
++        };
++        for (name, _, _, _) in outputs {
++            let Some(pid) = output_owner_pid(&name) else {
++                continue;
++            };
++            if pid == std::process::id() || std::path::Path::new(&format!("/proc/{pid}")).exists() {
++                continue;
++            }
++            match remove_output_dbus(&name) {
++                Ok(()) => tracing::info!(
++                    output = %name, owner_pid = pid,
++                    "cosmic: destroyed leftover virtual output from dead host"
++                ),
++                Err(e) => tracing::warn!(
++                    output = %name, owner_pid = pid, error = %format!("{e:#}"),
++                    "cosmic: failed to destroy leftover virtual output"
++                ),
++            }
++        }
++    });
++}
++
++fn listed(name: &str) -> bool {
++    match list_virtual_outputs_dbus() {
++        Ok(outs) => outs.iter().any(|(n, ..)| n == name),
++        Err(_) => output_mgmt::heads()
++            .map(|hs| hs.iter().any(|h| h.name == name))
++            .unwrap_or(true),
++    }
++}
++
++fn mode_matches(got: (u32, u32, u32), width: u32, height: u32, mhz: u32) -> bool {
++    (got.0, got.1) == (width, height) && got.2.abs_diff(mhz) <= 1000
++}
++
++fn wait_for_mode(name: &str, mode: Mode) -> Result<(u32, u32, u32)> {
++    let deadline = Instant::now() + MODE_WAIT;
++    loop {
++        let current = output_mgmt::heads()
++            .ok()
++            .and_then(|hs| hs.into_iter().find(|h| h.name == name).and_then(|h| h.mode));
++        match current {
++            Some(m) if mode_matches(m, mode.width, mode.height, mode.millihz()) => return Ok(m),
++            Some(m) if Instant::now() >= deadline => {
++                tracing::warn!(
++                    output = %name,
++                    want = %format!("{}x{}@{}", mode.width, mode.height, mode.refresh_hz),
++                    got = %format!("{}x{}@{}mHz", m.0, m.1, m.2),
++                    "cosmic: virtual output came up at another mode — streaming what it has"
++                );
++                return Ok(m);
++            }
++            None if Instant::now() >= deadline => {
++                // Fall back to the requested mode if D-Bus succeeded and wlr_output_manager lagged.
++                return Ok((mode.width, mode.height, mode.millihz().max(1000)));
++            }
++            _ => thread::sleep(Duration::from_millis(25)),
++        }
++    }
++}
++
++struct OutputGuard {
++    name: String,
++    seq: u64,
++}
++
++impl Drop for OutputGuard {
++    fn drop(&mut self) {
++        match remove_output_dbus(&self.name) {
++            Ok(()) => {
++                journal::done(self.seq);
++                tracing::info!(output = %self.name, "cosmic: virtual output removed");
++            }
++            Err(_) if !listed(&self.name) => journal::done(self.seq),
++            Err(e) => tracing::warn!(
++                output = %self.name, error = %format!("{e:#}"),
++                "cosmic: virtual output not removed"
++            ),
++        }
++    }
++}
++
++#[derive(Default)]
++pub struct CosmicDisplay {
++    client_fp: Option<[u8; 32]>,
++    topology: Option<crate::policy::Topology>,
++    last_slot: Option<u32>,
++    pending_undo: Vec<u64>,
++}
++
++impl Drop for CosmicDisplay {
++    fn drop(&mut self) {
++        let seqs = std::mem::take(&mut self.pending_undo);
++        journal::apply(&seqs, self);
++    }
++}
++
++impl VirtualDisplay for CosmicDisplay {
++    fn name(&self) -> &'static str {
++        "cosmic"
++    }
++
++    fn heads(&self) -> Result<Vec<crate::monitors::PhysicalMonitor>> {
++        list_monitors()
++    }
++
++    /// Direct capture paints COSMIC's cursor into the virtual output frames.
++    fn last_portal_cursor_mode(&self) -> Option<crate::PortalCursorMode> {
++        Some(crate::PortalCursorMode::Embedded)
++    }
++
++    fn set_client_identity(&mut self, fingerprint: Option<[u8; 32]>) {
++        self.client_fp = fingerprint;
++        let default = crate::policy::Identity::Shared;
++        self.last_slot = crate::identity::peek_slot(fingerprint, (0, 0), default);
++    }
++
++    fn set_topology(&mut self, topology: Option<crate::policy::Topology>) {
++        self.topology = topology;
++    }
++
++    fn topology(&self) -> Option<crate::policy::Topology> {
++        Some(crate::create_topology(self.topology, self.client_fp))
++    }
++
++    fn last_identity_slot(&self) -> Option<u32> {
++        self.last_slot
++    }
++
++    fn take_undo_seqs(&mut self) -> Vec<u64> {
++        std::mem::take(&mut self.pending_undo)
++    }
++
++    fn undo(&mut self, undo: &Undo) -> Result<()> {
++        undo_action(undo)
++    }
++
++    fn accepts_kept(&self, identity_slot: Option<u32>, output_name: Option<&str>) -> bool {
++        output_name.is_some() && crate::identity::may_reuse(identity_slot, self.client_fp)
++    }
++
++    fn session_cast_for(&mut self, _name: &str) -> Result<Option<SessionCastParts>> {
++        Ok(None)
++    }
++
++    fn create(&mut self, mode: Mode) -> Result<VirtualOutput> {
++        probe()?;
++        reclaim_leftovers_once();
++        self.last_slot = crate::identity::resolve_slot(
++            self.client_fp,
++            (mode.width, mode.height),
++            crate::policy::Identity::Shared,
++        );
++        let name = head_name(self.last_slot, listed);
++        let seq = journal::push(
++            "cosmic",
++            Undo::RemoveOutput {
++                name: name.clone(),
++                instance: instance(),
++            },
++        );
++        let guard = OutputGuard {
++            name: name.clone(),
++            seq,
++        };
++        let created =
++            create_named_output_dbus(&name, mode.width, mode.height, mode.millihz().max(1000))
++                .context("create a COSMIC virtual output")?;
++        let (width, height, mhz) = wait_for_mode(&created, mode)?;
++        focus_output(&created);
++        tracing::info!(output = %created, w = width, h = height, mhz, "cosmic virtual output ready");
++        if crate::backend::exclusive_wanted("cosmic", self.topology, self.client_fp) {
++            disable_other_heads(&created, &mut self.pending_undo);
++        }
++        let mut out =
++            VirtualOutput::owned(0, Some((width, height, mode.refresh_hz)), Box::new(guard));
++        out.refresh_mhz = Some(mhz);
++        out.output_name = Some(created);
++        Ok(out)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn owner_pid_matches_counter_names_only() {
++        assert_eq!(output_owner_pid("PF-4242-1"), Some(4242));
++        for name in ["PF-1", "VIRTUAL-1", "DP-1", "PF-x-1", "PF-42-"] {
++            assert_eq!(output_owner_pid(name), None, "{name}");
++        }
++    }
++
++    #[test]
++    fn mode_match_allows_one_hertz_tolerance() {
++        assert!(mode_matches((2560, 1440, 120_000), 2560, 1440, 120_000));
++        assert!(mode_matches((1920, 1080, 59_940), 1920, 1080, 60_000));
++        assert!(!mode_matches((1920, 1080, 58_000), 1920, 1080, 60_000));
++        assert!(!mode_matches((1920, 1200, 60_000), 1920, 1080, 60_000));
++    }
++
++    #[test]
++    fn cosmic_display_lists_heads_for_journal() {
++        let d = CosmicDisplay::default();
++        let err = VirtualDisplay::heads(&d)
++            .err()
++            .map(|e| format!("{e:#}"))
++            .unwrap_or_default();
++        assert!(!err.contains("lists no heads"), "{err}");
++    }
++}
+diff --git a/crates/host/pf-vdisplay/src/vdisplay/linux/gamescope/takeover.rs b/crates/host/pf-vdisplay/src/vdisplay/linux/gamescope/takeover.rs
+index 59f2349a8..bae6fce4c 100644
+--- a/crates/host/pf-vdisplay/src/vdisplay/linux/gamescope/takeover.rs
++++ b/crates/host/pf-vdisplay/src/vdisplay/linux/gamescope/takeover.rs
+@@ -2854,6 +2854,7 @@ mod tests {
+             ActiveKind::DesktopNiri,
+             ActiveKind::DesktopUmbriel,
+             ActiveKind::DesktopMango,
++            ActiveKind::DesktopCosmic,
+         ] {
+             assert!(switch_ends_mask_window(kind), "{kind:?}");
+         }
+diff --git a/crates/host/pf-vdisplay/src/vdisplay/linux/panel_dpms.rs b/crates/host/pf-vdisplay/src/vdisplay/linux/panel_dpms.rs
+index 70e40d267..686991011 100644
+--- a/crates/host/pf-vdisplay/src/vdisplay/linux/panel_dpms.rs
++++ b/crates/host/pf-vdisplay/src/vdisplay/linux/panel_dpms.rs
+@@ -387,6 +387,8 @@ enum Darkened {
+     Umbriel(Journaled),
+     /// mango: `sleep_monitor` per name, which keeps each head's place. Same discipline.
+     Mango(Journaled),
++    /// COSMIC: `SetOutputDpms` per name over `com.system76.CosmicComp.VirtualOutput`.
++    Cosmic(Journaled),
+     /// [`crate::drm_dpms`] hold: open `/dev/dri/cardN` fds. Re-light is
+     /// [`crate::drm_dpms::release`]; the kernel restores the console on last close.
+     Drm(crate::drm_dpms::DrmDarken),
+@@ -540,6 +542,15 @@ fn non_kde_desktop_darken() -> Option<Darkened> {
+         );
+         return Some(Darkened::Mango(mango));
+     }
++    if let Some(cosmic) = journaled("cosmic", |record| {
++        crate::cosmic::dpms_other_heads(record)
++    }) {
++        tracing::info!(
++            outputs = ?cosmic.heads,
++            "cosmic: desktop outputs off for the exclusive gamescope stream"
++        );
++        return Some(Darkened::Cosmic(cosmic));
++    }
+     if crate::niri::is_available() && crate::niri::desktop::power_off_others() {
+         tracing::info!("niri: desktop monitors off for the exclusive gamescope stream");
+         return Some(Darkened::Niri);
+@@ -708,6 +719,17 @@ fn relight(d: Darkened) {
+                 tracing::info!(outputs = ?back, "mango: desktop outputs back on");
+             }
+         }
++        Darkened::Cosmic(blanked) => {
++            let back = relit(&blanked, crate::cosmic::relight_heads);
++            if back.is_empty() {
++                tracing::error!(
++                    outputs = ?blanked.heads,
++                    "cosmic: the desktop outputs did not re-light"
++                );
++            } else {
++                tracing::info!(outputs = ?back, "cosmic: desktop outputs back on");
++            }
++        }
+         Darkened::Niri => match crate::niri::desktop::power_on_all() {
+             Ok(()) => tracing::info!("niri: desktop monitors back on"),
+             Err(e) => tracing::error!(
+@@ -746,6 +768,9 @@ pub(crate) fn wake_head(compositor: crate::Compositor, connector: &str) -> anyho
+         Compositor::Mango => wake_if_dark(crate::mango::desktop::head_powered(connector), || {
+             crate::mango::desktop::set_dpms(connector, true)
+         }),
++        Compositor::Cosmic => wake_if_dark(crate::cosmic::head_powered(connector), || {
++            crate::cosmic::set_dpms(connector, true)
++        }),
+         Compositor::Kwin => Ok(wake_kwin_head(connector)),
+         Compositor::Niri | Compositor::Mutter | Compositor::Gamescope | Compositor::Windows => {
+             Ok(false)
+diff --git a/crates/host/pf-vdisplay/src/vdisplay/mirror.rs b/crates/host/pf-vdisplay/src/vdisplay/mirror.rs
+index 63f0dedb9..99bb71927 100644
+--- a/crates/host/pf-vdisplay/src/vdisplay/mirror.rs
++++ b/crates/host/pf-vdisplay/src/vdisplay/mirror.rs
+@@ -247,6 +247,8 @@ impl MirrorDisplay {
+             #[cfg(target_os = "linux")]
+             Compositor::Mango => crate::mango::stream_existing_output(&target.connector),
+             #[cfg(target_os = "linux")]
++            Compositor::Cosmic => crate::cosmic::stream_existing_output(&target.connector),
++            #[cfg(target_os = "linux")]
+             Compositor::Hyprland => crate::portal_cast::stream_existing_output(
+                 &crate::hyprland::SELECTOR,
+                 &target.connector,
+@@ -339,7 +341,8 @@ fn names_ours_conclusively(compositor: Compositor) -> bool {
+         | Compositor::Hyprland
+         | Compositor::Niri
+         | Compositor::Umbriel
+-        | Compositor::Mango => true,
++        | Compositor::Mango
++        | Compositor::Cosmic => true,
+         // Sway's `HEADLESS-N` includes its own; Mutter has no distinguishing name;
+         // gamescope only reports the real DRM head. A hint at most.
+         Compositor::Wlroots | Compositor::Mutter | Compositor::Gamescope => false,
+diff --git a/crates/host/pf-vdisplay/src/vdisplay/monitors.rs b/crates/host/pf-vdisplay/src/vdisplay/monitors.rs
+index 220759d95..8d4f2c842 100644
+--- a/crates/host/pf-vdisplay/src/vdisplay/monitors.rs
++++ b/crates/host/pf-vdisplay/src/vdisplay/monitors.rs
+@@ -131,6 +131,8 @@ pub fn list(compositor: Compositor) -> Result<Vec<PhysicalMonitor>> {
+         Compositor::Umbriel => crate::umbriel::list_monitors(),
+         #[cfg(target_os = "linux")]
+         Compositor::Mango => crate::mango::list_monitors(),
++        #[cfg(target_os = "linux")]
++        Compositor::Cosmic => crate::cosmic::list_monitors(),
+         // Game Mode gamescope is DRM master and has a real connector; nested
+         // ones this crate spawns are headless. Empty list, not an error, for those.
+         #[cfg(target_os = "linux")]
+diff --git a/crates/host/pf-vdisplay/src/vdisplay/routing.rs b/crates/host/pf-vdisplay/src/vdisplay/routing.rs
+index 84d271d76..a29b0a5d8 100644
+--- a/crates/host/pf-vdisplay/src/vdisplay/routing.rs
++++ b/crates/host/pf-vdisplay/src/vdisplay/routing.rs
+@@ -169,8 +169,9 @@ pub fn input_backend_id(chosen: Compositor) -> &'static str {
+         // org_kde_kwin_fake_input — no RemoteDesktop portal. Headless krdpserver
+         // path; the shipped .desktop authorizes it.
+         Compositor::Kwin => "kwin",
+-        // Neither fake_input nor wlr virtual-input → libei via Mutter's direct RemoteDesktop API.
+-        Compositor::Mutter => "libei",
++        // Neither fake_input nor wlr virtual-input → libei via Mutter's direct RemoteDesktop API,
++        // or COSMIC's direct EIS / RemoteDesktop portal.
++        Compositor::Mutter | Compositor::Cosmic => "libei",
+         // Hyprland still speaks `zwlr_virtual_pointer_v1` + `zwp_virtual_keyboard_v1`
+         // — same wlr injector as sway/river.
+         // niri 26.04 serves both too, and so does biri.
+@@ -365,6 +366,10 @@ pub fn focus_streamed_output(compositor: Compositor, name: &str) -> bool {
+             mango::focus_output(name);
+             true
+         }
++        Compositor::Cosmic if hyprland::is_managed_output(name) => {
++            cosmic::focus_output(name);
++            true
++        }
+         // No `_` arm: a new backend must decide here. Silent "no focus" only
+         // shows up as a game on the wrong screen.
+         Compositor::Hyprland
+@@ -375,6 +380,7 @@ pub fn focus_streamed_output(compositor: Compositor, name: &str) -> bool {
+         | Compositor::Niri
+         | Compositor::Umbriel
+         | Compositor::Mango
++        | Compositor::Cosmic
+         | Compositor::Windows => false,
+     }
+ }
+@@ -418,7 +424,11 @@ impl WorkspaceClaim {
+             Compositor::Umbriel => umbriel::desktop::focus_workspace(&self.output, self.restore),
+             Compositor::Mango => mango::desktop::focus_workspace(&self.output, self.restore),
+             // No `_` arm: only a backend that claims can release.
+-            Compositor::Kwin | Compositor::Mutter | Compositor::Gamescope | Compositor::Windows => {
++            Compositor::Kwin
++            | Compositor::Mutter
++            | Compositor::Cosmic
++            | Compositor::Gamescope
++            | Compositor::Windows => {
+                 return
+             }
+         };
+@@ -519,6 +529,7 @@ pub fn claim_workspace(
+         | Compositor::Niri
+         | Compositor::Umbriel
+         | Compositor::Mango
++        | Compositor::Cosmic
+         | Compositor::Windows => {
+             tracing::info!(
+                 compositor = compositor.id(), output = %name,
+diff --git a/crates/host/pf-vdisplay/src/vdisplay/session.rs b/crates/host/pf-vdisplay/src/vdisplay/session.rs
+index 24ba1b2b0..1dc101d4d 100644
+--- a/crates/host/pf-vdisplay/src/vdisplay/session.rs
++++ b/crates/host/pf-vdisplay/src/vdisplay/session.rs
+@@ -167,6 +167,7 @@ pub(crate) fn is_desktop_kind(kind: ActiveKind) -> bool {
+             | ActiveKind::DesktopNiri
+             | ActiveKind::DesktopUmbriel
+             | ActiveKind::DesktopMango
++            | ActiveKind::DesktopCosmic
+     )
+ }
+ 
+@@ -187,6 +188,8 @@ pub enum ActiveKind {
+     DesktopUmbriel,
+     /// mango: JSON IPC on `$MANGO_INSTANCE_SIGNATURE`, wlr virtual input.
+     DesktopMango,
++    /// COSMIC (`cosmic-comp`): D-Bus VirtualOutput API, direct capture, libei input.
++    DesktopCosmic,
+     None,
+ }
+ 
+@@ -227,6 +230,7 @@ pub fn compositor_for_kind(kind: ActiveKind) -> Option<Compositor> {
+         ActiveKind::DesktopNiri => Some(Compositor::Niri),
+         ActiveKind::DesktopUmbriel => Some(Compositor::Umbriel),
+         ActiveKind::DesktopMango => Some(Compositor::Mango),
++        ActiveKind::DesktopCosmic => Some(Compositor::Cosmic),
+         ActiveKind::None => None,
+     }
+ }
+@@ -333,6 +337,7 @@ pub fn detect_active_session() -> ActiveSession {
+                 (ActiveKind::DesktopUmbriel, 4)
+             }
+             "mango" => (ActiveKind::DesktopMango, 4),
++            "cosmic-comp" => (ActiveKind::DesktopCosmic, 4),
+             _ => continue,
+         };
+         // Lowest pid among same-priority hits, so `/proc` order cannot flap `winning_pid`
+@@ -351,7 +356,8 @@ pub fn detect_active_session() -> ActiveSession {
+         | ActiveKind::DesktopHyprland
+         | ActiveKind::DesktopNiri
+         | ActiveKind::DesktopUmbriel
+-        | ActiveKind::DesktopMango => find_wayland_socket(&env, &xdg_runtime_dir, uid),
++        | ActiveKind::DesktopMango
++        | ActiveKind::DesktopCosmic => find_wayland_socket(&env, &xdg_runtime_dir, uid),
+         _ => None,
+     };
+     let xdg_current_desktop = match kind {
+@@ -364,6 +370,7 @@ pub fn detect_active_session() -> ActiveSession {
+         ActiveKind::DesktopNiri => Some("niri".to_string()),
+         ActiveKind::DesktopUmbriel => Some("umbriel".to_string()),
+         ActiveKind::DesktopMango => Some("mango".to_string()),
++        ActiveKind::DesktopCosmic => Some("COSMIC".to_string()),
+         ActiveKind::Gaming => Some("gamescope".to_string()),
+         ActiveKind::None => None,
+     };
+diff --git a/crates/host/pf-vdisplay/src/vdisplay/toplevels.rs b/crates/host/pf-vdisplay/src/vdisplay/toplevels.rs
+index 63adb7697..6d6e78b95 100644
+--- a/crates/host/pf-vdisplay/src/vdisplay/toplevels.rs
++++ b/crates/host/pf-vdisplay/src/vdisplay/toplevels.rs
+@@ -81,6 +81,7 @@ pub fn list_toplevels(compositor: Compositor, output: &str) -> Vec<Toplevel> {
+         | Compositor::Niri
+         | Compositor::Umbriel
+         | Compositor::Mango
++        | Compositor::Cosmic
+         | Compositor::Windows => {
+             tracing::info!(
+                 compositor = compositor.id(), output = %output,
+@@ -109,7 +110,7 @@ pub fn list_all_toplevels(compositor: Compositor) -> Option<Vec<Toplevel>> {
+         Compositor::Niri => Some(niri::desktop::toplevels(None)),
+         Compositor::Umbriel => Some(umbriel::desktop::toplevels(None)),
+         Compositor::Mango => Some(mango::desktop::toplevels(None)),
+-        Compositor::Gamescope | Compositor::Windows => None,
++        Compositor::Cosmic | Compositor::Gamescope | Compositor::Windows => None,
+     }
+ }
+ 
+@@ -123,9 +124,11 @@ pub fn places_windows(compositor: Compositor) -> bool {
+         | Compositor::Umbriel
+         | Compositor::Mango => true,
+         // No `_` arm; same backends as [`window_action`].
+-        Compositor::Kwin | Compositor::Mutter | Compositor::Gamescope | Compositor::Windows => {
+-            false
+-        }
++        Compositor::Kwin
++        | Compositor::Mutter
++        | Compositor::Cosmic
++        | Compositor::Gamescope
++        | Compositor::Windows => false,
+     }
+ }
+ 
+@@ -146,7 +149,11 @@ pub fn move_toplevel_to_output(
+         Compositor::Mango => mango::desktop::move_to_output(id, output),
+         // No `_` arm. KWin and Mutter name no window's head, gamescope and Windows
+         // list nothing, and `places_windows` is false for all four.
+-        Compositor::Kwin | Compositor::Mutter | Compositor::Gamescope | Compositor::Windows => {
++        Compositor::Kwin
++        | Compositor::Mutter
++        | Compositor::Cosmic
++        | Compositor::Gamescope
++        | Compositor::Windows => {
+             anyhow::bail!("{} cannot move a window", compositor.id())
+         }
+     }
+@@ -179,7 +186,11 @@ pub fn window_action(
+         Compositor::Mango => mango::desktop::window_action(verb, id),
+         // No `_` arm. Unreachable while the backends above are the only ones
+         // that list, and a compile error the day another one does.
+-        Compositor::Kwin | Compositor::Mutter | Compositor::Gamescope | Compositor::Windows => {
++        Compositor::Kwin
++        | Compositor::Mutter
++        | Compositor::Cosmic
++        | Compositor::Gamescope
++        | Compositor::Windows => {
+             anyhow::bail!("{} cannot act on a window", compositor.id())
+         }
+     }
+@@ -196,6 +207,7 @@ pub fn toplevels_token(compositor: Compositor) -> Option<u64> {
+         Compositor::Wlroots
+         | Compositor::Umbriel
+         | Compositor::Mango
++        | Compositor::Cosmic
+         | Compositor::Kwin
+         | Compositor::Mutter
+         | Compositor::Gamescope
+diff --git a/crates/host/punktfunk-host/src/gamestream/apps.rs b/crates/host/punktfunk-host/src/gamestream/apps.rs
+index 8d91f2eb6..9399b545b 100644
+--- a/crates/host/punktfunk-host/src/gamestream/apps.rs
++++ b/crates/host/punktfunk-host/src/gamestream/apps.rs
+@@ -72,6 +72,7 @@ fn parse_compositor(s: &str) -> Option<crate::vdisplay::Compositor> {
+         "niri" | "biri" => Some(Niri),
+         "umbriel" => Some(Umbriel),
+         "mango" | "mangowm" | "mangowc" => Some(Mango),
++        "cosmic" | "cosmic-comp" => Some(Cosmic),
+         "wlroots" | "sway" | "river" => Some(Wlroots),
+         _ => None,
+     }
+diff --git a/crates/host/punktfunk-host/src/mgmt/tests/display.rs b/crates/host/punktfunk-host/src/mgmt/tests/display.rs
+index 7ff5ed918..8d95e71a3 100644
+--- a/crates/host/punktfunk-host/src/mgmt/tests/display.rs
++++ b/crates/host/punktfunk-host/src/mgmt/tests/display.rs
+@@ -90,7 +90,8 @@ async fn compositors_lists_all_backends_with_flags() {
+                 "hyprland",
+                 "niri",
+                 "umbriel",
+-                "mango"
++                "mango",
++                "cosmic"
+             ]
+         );
+     }
+diff --git a/crates/host/punktfunk-host/src/native.rs b/crates/host/punktfunk-host/src/native.rs
+index 2470a0f4b..e1f862e7f 100644
+--- a/crates/host/punktfunk-host/src/native.rs
++++ b/crates/host/punktfunk-host/src/native.rs
+@@ -1011,6 +1011,12 @@ pub(crate) fn setup_failed_sentence(e: &anyhow::Error) -> Option<Said> {
+                 "This mango session can't be captured directly; the stream needs a GPU encoder.",
+             ));
+         }
++        if crate::vdisplay::in_use() == Some(crate::vdisplay::Compositor::Cosmic) {
++            return Some(Said::new(
++                "close_cosmic_no_capture",
++                "This COSMIC session can't be captured directly; the stream needs a GPU encoder.",
++            ));
++        }
+         return Some(Said::new(
+             "close_umbriel_no_capture",
+             "This Umbriel session can't be captured directly; the stream needs a GPU encoder.",
+diff --git a/crates/host/punktfunk-host/src/native/stream/pipeline.rs b/crates/host/punktfunk-host/src/native/stream/pipeline.rs
+index 84b67b97a..0afad8da8 100644
+--- a/crates/host/punktfunk-host/src/native/stream/pipeline.rs
++++ b/crates/host/punktfunk-host/src/native/stream/pipeline.rs
+@@ -1168,7 +1168,7 @@ mod tests {
+         let session = punktfunk_core::Mode::exact(2560, 1440, 59_940);
+         let mult = |c| pf_host_config::config().vdisplay_hz_mult_for(60, cfg!(windows)) * c;
+         for id in [
+-            "wlroots", "hyprland", "mutter", "kwin", "niri", "umbriel", "mango",
++            "wlroots", "hyprland", "mutter", "kwin", "niri", "umbriel", "mango", "cosmic",
+         ] {
+             assert_eq!(
+                 display_mode_for(session, id).millihz(),
+diff --git a/crates/host/punktfunk-host/src/native/stream/state.rs b/crates/host/punktfunk-host/src/native/stream/state.rs
+index bc0f85b3c..23e252689 100644
+--- a/crates/host/punktfunk-host/src/native/stream/state.rs
++++ b/crates/host/punktfunk-host/src/native/stream/state.rs
+@@ -1607,6 +1607,7 @@ fn window_source(
+             | Compositor::Niri
+             | Compositor::Umbriel
+             | Compositor::Mango
++            | Compositor::Cosmic
+             | Compositor::Kwin
+             | Compositor::Mutter => Some(WindowSource::Toplevels {
+                 compositor,
+diff --git a/crates/host/punktfunk-host/src/session_plan.rs b/crates/host/punktfunk-host/src/session_plan.rs
+index 58ea9cc8b..5a1b82ed6 100644
+--- a/crates/host/punktfunk-host/src/session_plan.rs
++++ b/crates/host/punktfunk-host/src/session_plan.rs
+@@ -456,6 +456,7 @@ pub(crate) fn compositor_embeds_pointer(compositor: pf_vdisplay::Compositor) ->
+             | Compositor::Niri
+             | Compositor::Umbriel
+             | Compositor::Mango
++            | Compositor::Cosmic
+     )
+ }
+ 
+-- 
+2.53.0
+

@@ -1,0 +1,164 @@
+name: Publish APT Repository (GitHub Pages)
+
+on:
+  workflow_run:
+    workflows:
+      - 'cosmic-comp — Build & Publish Release'
+      - 'punktfunk — Build & Publish Release'
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install APT repo tools
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            apt-utils \
+            dpkg-dev \
+            gnupg
+
+      - name: Download latest .deb packages from GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p apt-repo/pool/main apt-repo/dists/stable/main/binary-amd64
+
+          # Fetch the latest release tag for each package prefix
+          for prefix in "cosmic-comp-" "punktfunk-"; do
+            tag=$(gh release list --repo "${{ github.repository }}" --limit 50 --json tagName \
+              --jq "[.[] | select(.tagName | startswith(\"${prefix}\"))][0].tagName // empty")
+            if [ -n "$tag" ]; then
+              echo "Downloading .deb assets from release: ${tag}"
+              gh release download "$tag" \
+                --repo "${{ github.repository }}" \
+                --pattern '*.deb' \
+                --dir apt-repo/pool/main \
+                --clobber
+            else
+              echo "No release found for prefix ${prefix}, skipping."
+            fi
+          done
+
+          ls -lh apt-repo/pool/main
+
+      - name: Generate APT Packages and Release metadata
+        run: |
+          cd apt-repo
+          dpkg-scanpackages --multiversion pool/main > dists/stable/main/binary-amd64/Packages
+          gzip -9c dists/stable/main/binary-amd64/Packages > dists/stable/main/binary-amd64/Packages.gz
+
+          cat > /tmp/apt-ftparchive.conf <<'EOF'
+          APT::FTPArchive::Release {
+            Origin "cosmic-punktfunk";
+            Label "cosmic-punktfunk";
+            Suite "stable";
+            Codename "stable";
+            Architectures "amd64";
+            Components "main";
+            Description "Patched cosmic-comp (virtual displays) and punktfunk-host (COSMIC support)";
+          };
+          EOF
+
+          apt-ftparchive -c /tmp/apt-ftparchive.conf release dists/stable > dists/stable/Release
+
+      - name: Sign APT Release and export public key
+        env:
+          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+          APT_GPG_PASSPHRASE: ${{ secrets.APT_GPG_PASSPHRASE }}
+        run: |
+          if [ -z "$APT_GPG_PRIVATE_KEY" ]; then
+            echo "::error::APT_GPG_PRIVATE_KEY secret is not set. See README.md for one-time GPG setup."
+            exit 1
+          fi
+
+          export GNUPGHOME="$(mktemp -d)"
+          chmod 700 "$GNUPGHOME"
+          printf '%s\n' "$APT_GPG_PRIVATE_KEY" | gpg --batch --import
+
+          KEY_ID=$(gpg --list-secret-keys --with-colons | awk -F: '$1=="sec"{print $5; exit}')
+          gpg --batch --armor --export "$KEY_ID" > apt-repo/archive-key.asc
+          gpg --dearmor < apt-repo/archive-key.asc > apt-repo/archive-key.gpg
+
+          cd apt-repo/dists/stable
+          PASS_ARGS=()
+          if [ -n "$APT_GPG_PASSPHRASE" ]; then
+            PASS_ARGS=(--pinentry-mode loopback --passphrase "$APT_GPG_PASSPHRASE")
+          fi
+          gpg --batch --yes "${PASS_ARGS[@]}" --default-key "$KEY_ID" -abs -o Release.gpg Release
+          gpg --batch --yes "${PASS_ARGS[@]}" --default-key "$KEY_ID" --clearsign -o InRelease Release
+
+      - name: Generate GitHub Pages index.html and install.sh
+        run: |
+          REPO_OWNER="${{ github.repository_owner }}"
+          REPO_NAME="${{ github.event.repository.name }}"
+          PAGES_URL="https://${REPO_OWNER}.github.io/${REPO_NAME}"
+
+          sed "s|^PAGES_URL=\"\${PAGES_URL:-}\"|PAGES_URL=\"\${PAGES_URL:-${PAGES_URL}}\"|" \
+            scripts/install-apt-repo.sh > apt-repo/install.sh
+          chmod 0755 apt-repo/install.sh
+
+          cat > apt-repo/index.html <<EOF
+          <!doctype html>
+          <html lang="en">
+          <head><meta charset="utf-8"><title>cosmic-punktfunk APT Repository</title></head>
+          <body style="font-family: system-ui, sans-serif; max-width: 760px; margin: 2rem auto; padding: 0 1rem; line-height: 1.5;">
+            <h1>cosmic-punktfunk APT Repository</h1>
+            <p>Signed APT repository serving patched <code>cosmic-comp</code> (virtual display support) and <code>punktfunk-host</code> (COSMIC desktop support) for Pop!_OS / Ubuntu 26.04.</p>
+            <h2>Quick Install on Pop!_OS 26.04</h2>
+            <pre style="background:#111;color:#eee;padding:1rem;border-radius:6px;overflow-x:auto;">curl -fsSL ${PAGES_URL}/install.sh | bash</pre>
+            <h2>Manual Setup</h2>
+            <pre style="background:#111;color:#eee;padding:1rem;border-radius:6px;overflow-x:auto;">curl -fsSL ${PAGES_URL}/archive-key.gpg | sudo tee /etc/apt/keyrings/cosmic-punktfunk.gpg >/dev/null
+          sudo tee /etc/apt/sources.list.d/cosmic-punktfunk.sources >/dev/null &lt;&lt;'SRC'
+          Types: deb
+          URIs: ${PAGES_URL}/
+          Suites: stable
+          Components: main
+          Architectures: amd64
+          Signed-By: /etc/apt/keyrings/cosmic-punktfunk.gpg
+          SRC
+          sudo tee /etc/apt/preferences.d/cosmic-punktfunk >/dev/null &lt;&lt;'PIN'
+          Package: cosmic-comp punktfunk-host
+          Pin: origin "${REPO_OWNER}.github.io"
+          Pin-Priority: 1001
+          PIN
+          sudo apt update &amp;&amp; sudo apt install cosmic-comp punktfunk-host</pre>
+            <h2>Available Packages</h2>
+            <ul>
+          $(for f in apt-repo/pool/main/*.deb; do b=$(basename "$f"); echo "      <li><a href=\"pool/main/${b}\">${b}</a></li>"; done)
+            </ul>
+          </body>
+          </html>
+          EOF
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: apt-repo
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

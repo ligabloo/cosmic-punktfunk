@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+DEST="com.system76.CosmicComp"
+OBJ="/com/system76/CosmicComp/VirtualOutput"
+IFACE="com.system76.CosmicComp.VirtualOutput"
+
+usage() {
+  cat <<'EOF'
+Usage:
+  cosmic-virtual-output add [--name NAME] WIDTHxHEIGHT[@HZ]
+  cosmic-virtual-output remove NAME
+  cosmic-virtual-output list
+
+Examples:
+  cosmic-virtual-output add 1920x1080@60
+  cosmic-virtual-output add --name VIRTUAL-SUNSHINE 2560x1440@120
+  cosmic-virtual-output remove VIRTUAL-SUNSHINE
+  cosmic-virtual-output list
+EOF
+}
+
+if [ $# -lt 1 ]; then
+  usage
+  exit 1
+fi
+
+cmd="$1"
+shift
+
+case "$cmd" in
+  add|create)
+    name=""
+    if [ "${1:-}" = "--name" ]; then
+      name="${2:?Missing value for --name}"
+      shift 2
+    fi
+    spec="${1:-1920x1080@60}"
+    if [[ "$spec" =~ ^([0-9]+)[xX]([0-9]+)(@([0-9]+(\.[0-9]+)?))?$ ]]; then
+      w="${BASH_REMATCH[1]}"
+      h="${BASH_REMATCH[2]}"
+      hz="${BASH_REMATCH[4]:-60}"
+      # Convert Hz to mHz (keep as-is if >= 1000)
+      mhz=$(awk -v hz="$hz" 'BEGIN { if (hz >= 1000) printf "%d", hz + 0.5; else printf "%d", hz * 1000 + 0.5 }')
+    else
+      echo "Invalid mode spec: $spec (expected WIDTHxHEIGHT[@HZ])" >&2
+      exit 1
+    fi
+
+    if [ -n "$name" ]; then
+      busctl --user call "$DEST" "$OBJ" "$IFACE" CreateNamedOutput suuu "$name" "$w" "$h" "$mhz"
+    else
+      busctl --user call "$DEST" "$OBJ" "$IFACE" CreateOutput uuu "$w" "$h" "$mhz"
+    fi
+    ;;
+
+  remove|rm|del)
+    name="${1:?Missing output name}"
+    busctl --user call "$DEST" "$OBJ" "$IFACE" RemoveOutput s "$name"
+    ;;
+
+  list|ls)
+    busctl --user call "$DEST" "$OBJ" "$IFACE" ListOutputs
+    ;;
+
+  -h|--help|help)
+    usage
+    ;;
+
+  *)
+    echo "Unknown command: $cmd" >&2
+    usage
+    exit 1
+    ;;
+esac

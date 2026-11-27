@@ -1,0 +1,113 @@
+name: cosmic-comp — Build & Publish Release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'packages/cosmic-comp/**'
+      - 'scripts/apply-patches.sh'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: ubuntu:26.04
+    outputs:
+      upstream_tag: ${{ steps.version.outputs.upstream_tag }}
+      release_tag: ${{ steps.version.outputs.release_tag }}
+    steps:
+      - name: Install base tools and build dependencies
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential \
+            ca-certificates \
+            cmake \
+            curl \
+            dpkg-dev \
+            git \
+            libdbus-1-dev \
+            libdisplay-info-dev \
+            libegl1-mesa-dev \
+            libfontconfig-dev \
+            libgbm-dev \
+            libinput-dev \
+            libpixman-1-dev \
+            libseat-dev \
+            libsystemd-dev \
+            libudev-dev \
+            libwayland-dev \
+            libxcb1-dev \
+            libxkbcommon-dev \
+            pkg-config
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute release tag and patch revision
+        id: version
+        run: |
+          source ./packages/cosmic-comp/upstream.env
+          PREFIX="cosmic-comp-${UPSTREAM_TAG}-patched."
+          LAST=$(git tag -l "${PREFIX}*" --sort=-v:refname | head -n1)
+          if [ -z "$LAST" ]; then
+            NEXT=1
+          else
+            NEXT=$(( ${LAST##*.} + 1 ))
+          fi
+          echo "upstream_tag=${UPSTREAM_TAG}" >> "$GITHUB_OUTPUT"
+          echo "patch_rev=${NEXT}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${PREFIX}${NEXT}" >> "$GITHUB_OUTPUT"
+
+      - name: Clone upstream & apply patches
+        run: ./scripts/apply-patches.sh cosmic-comp
+
+      - name: Detect Rust toolchain from upstream
+        id: rust-version
+        run: |
+          CHANNEL=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' packages/cosmic-comp/src/rust-toolchain.toml)
+          echo "channel=${CHANNEL:-stable}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: ${{ steps.rust-version.outputs.channel }}
+          rustflags: ''
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: packages/cosmic-comp/src
+          key: cosmic-comp
+
+      - name: Build .deb and tarball
+        run: ./packages/cosmic-comp/scripts/build-deb.sh "${{ steps.version.outputs.patch_rev }}"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cosmic-comp-dist
+          path: packages/cosmic-comp/dist/*
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: cosmic-comp-dist
+          path: dist
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${{ needs.build.outputs.release_tag }}" \
+            dist/* \
+            --title "cosmic-comp ${{ needs.build.outputs.upstream_tag }} (${{ needs.build.outputs.release_tag }})" \
+            --notes "Patched build of \`pop-os/cosmic-comp\` \`${{ needs.build.outputs.upstream_tag }}\` with virtual display support."

@@ -1,0 +1,8 @@
+# Upstream source working trees (cloned by scripts/apply-patches.sh)
+/packages/*/src/
+
+# Local build outputs
+/dist/
+/packages/*/dist/
+*.deb
+*.tar.gz

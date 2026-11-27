@@ -1,0 +1,111 @@
+name: punktfunk — Build & Publish Release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'packages/punktfunk/**'
+      - 'scripts/apply-patches.sh'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: ubuntu:24.04
+    outputs:
+      upstream_tag: ${{ steps.version.outputs.upstream_tag }}
+      release_tag: ${{ steps.version.outputs.release_tag }}
+    steps:
+      - name: Install base tools and build dependencies
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential \
+            ca-certificates \
+            clang \
+            cmake \
+            curl \
+            dpkg-dev \
+            git \
+            libclang-dev \
+            libdrm-dev \
+            libegl-dev \
+            libgbm-dev \
+            libgl-dev \
+            libpipewire-0.3-dev \
+            libvulkan-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            mold \
+            pkg-config
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute release tag and patch revision
+        id: version
+        run: |
+          source ./packages/punktfunk/upstream.env
+          PREFIX="punktfunk-${UPSTREAM_TAG}-cosmic."
+          LAST=$(git tag -l "${PREFIX}*" --sort=-v:refname | head -n1)
+          if [ -z "$LAST" ]; then
+            NEXT=1
+          else
+            NEXT=$(( ${LAST##*.} + 1 ))
+          fi
+          echo "upstream_tag=${UPSTREAM_TAG}" >> "$GITHUB_OUTPUT"
+          echo "patch_rev=${NEXT}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${PREFIX}${NEXT}" >> "$GITHUB_OUTPUT"
+
+      - name: Clone upstream & apply patches
+        run: ./scripts/apply-patches.sh punktfunk
+
+      - name: Detect Rust toolchain from upstream
+        id: rust-version
+        run: |
+          CHANNEL=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' packages/punktfunk/src/rust-toolchain.toml)
+          echo "channel=${CHANNEL:-stable}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: ${{ steps.rust-version.outputs.channel }}
+          rustflags: ''
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: packages/punktfunk/src
+          key: punktfunk
+
+      - name: Build punktfunk-host .deb
+        run: ./packages/punktfunk/scripts/build-deb.sh "${{ steps.version.outputs.patch_rev }}"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: punktfunk-dist
+          path: packages/punktfunk/dist/*
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: punktfunk-dist
+          path: dist
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${{ needs.build.outputs.release_tag }}" \
+            dist/* \
+            --title "punktfunk ${{ needs.build.outputs.upstream_tag }} (${{ needs.build.outputs.release_tag }})" \
+            --notes "Patched build of \`punktfunk/punktfunk\` \`${{ needs.build.outputs.upstream_tag }}\` with COSMIC desktop support."

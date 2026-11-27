@@ -1,0 +1,70 @@
+name: cosmic-comp — Test Patches & Build
+
+on:
+  pull_request:
+    paths:
+      - 'packages/cosmic-comp/**'
+      - 'scripts/**'
+      - '.github/workflows/cosmic-comp-test.yml'
+  workflow_dispatch:
+
+jobs:
+  verify:
+    name: verify-cosmic-comp
+    runs-on: ubuntu-latest
+    container:
+      image: ubuntu:26.04
+    steps:
+      - name: Install base tools and build dependencies
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential \
+            ca-certificates \
+            cmake \
+            curl \
+            dpkg-dev \
+            git \
+            libdbus-1-dev \
+            libdisplay-info-dev \
+            libegl1-mesa-dev \
+            libfontconfig-dev \
+            libgbm-dev \
+            libinput-dev \
+            libpixman-1-dev \
+            libseat-dev \
+            libsystemd-dev \
+            libudev-dev \
+            libwayland-dev \
+            libxcb1-dev \
+            libxkbcommon-dev \
+            pkg-config
+
+      - uses: actions/checkout@v4
+
+      - name: Clone upstream & apply patches
+        run: ./scripts/apply-patches.sh cosmic-comp
+
+      - name: Detect Rust toolchain from upstream
+        id: rust-version
+        run: |
+          CHANNEL=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' packages/cosmic-comp/src/rust-toolchain.toml)
+          echo "channel=${CHANNEL:-stable}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: ${{ steps.rust-version.outputs.channel }}
+          rustflags: ''
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: packages/cosmic-comp/src
+          key: cosmic-comp
+
+      - name: Build & check patched cosmic-comp
+        working-directory: packages/cosmic-comp/src
+        run: |
+          cargo check --all-targets --locked
+          cargo test --lib --locked
